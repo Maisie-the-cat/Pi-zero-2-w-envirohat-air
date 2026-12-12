@@ -33,7 +33,9 @@ class TestReadSensors:
         if timestamp.tzinfo is None:
             timestamp = timestamp.replace(tzinfo=timezone.utc)
         assert before - timedelta(seconds=5) <= timestamp <= after + timedelta(seconds=5)
-        assert data["temperature"] == 21.5
+        # Raw 21.5 °C, CPU 42 °C, default factor 2.25:
+        # 21.5 - (42 - 21.5) / 2.25 = 12.39 °C compensated.
+        assert data["temperature"] == pytest.approx(12.3889, abs=1e-3)
         assert data["pm25"] == 7.0
 
     def test_pms_failure_yields_none_not_zero(self, stubbed_sensors):
@@ -44,7 +46,9 @@ class TestReadSensors:
         assert data["pm1"] is None
         assert data["pm25"] is None
         assert data["pm10"] is None
-        assert data["temperature"] == 21.5
+        # Raw 21.5 °C, CPU 42 °C, default factor 2.25:
+        # 21.5 - (42 - 21.5) / 2.25 = 12.39 °C compensated.
+        assert data["temperature"] == pytest.approx(12.3889, abs=1e-3)
 
     def test_one_sensor_failure_does_not_lose_the_rest(self, stubbed_sensors):
         stubbed_sensors.light_sensor.read.side_effect = OSError("i2c error")
@@ -52,7 +56,9 @@ class TestReadSensors:
 
         assert data is not None
         assert data["light"] is None
-        assert data["temperature"] == 21.5
+        # Raw 21.5 °C, CPU 42 °C, default factor 2.25:
+        # 21.5 - (42 - 21.5) / 2.25 = 12.39 °C compensated.
+        assert data["temperature"] == pytest.approx(12.3889, abs=1e-3)
         assert data["pm25"] == 7.0
 
     def test_nan_from_sensor_becomes_none(self, stubbed_sensors):
