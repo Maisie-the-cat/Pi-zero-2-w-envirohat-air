@@ -1,0 +1,69 @@
+name: CI
+
+# Test CI: unit tests must pass on every push and pull request, not just
+# the security scans. Hardware dependencies (requirements-hardware.txt)
+# are deliberately NOT installed here -- they only build on a Raspberry
+# Pi, and the unit tests mock the sensors. requirements.txt is kept
+# hardware-free for exactly this reason.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.11 is what Raspberry Pi OS (Bookworm) ships; 3.12 is current.
+        python-version: ['3.11', '3.12']
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install runtime and test dependencies
+        run: >-
+          python -m pip install --disable-pip-version-check
+          -r requirements.txt -r requirements-dev.txt
+
+      - name: Byte-compile all Python
+        run: python -m compileall -q logger.py tests
+
+      - name: Run unit tests
+        env:
+          PYTHON: python
+        run: ./tests/run_tests.sh
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # shellcheck is preinstalled on GitHub's Ubuntu runners.
+      - name: Run ShellCheck on all shell scripts
+        run: shellcheck setup.sh Grafana.sh tests/run_tests.sh
