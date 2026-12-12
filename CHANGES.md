@@ -28,6 +28,19 @@ will surprise anyone relying on the old behaviour.
   interval/batch/pool, out-of-range ports and misspelled booleans (e.g.
   `USE_ASYNC=ture`) now fail startup loudly instead of silently falling back
   to defaults.
+- **CPU-temperature compensation for the BME280 (on by default).**
+  Stored temperature is now
+  `raw - (smoothed_cpu_temp - raw) / CPU_TEMP_COMPENSATION_FACTOR`
+  (default factor 2.25 from Pimoroni's Enviro+ examples, CPU temperature
+  smoothed over `CPU_TEMP_SMOOTHING_WINDOW` samples, default 5), and
+  relative humidity is re-expressed at the corrected temperature
+  (Magnus formula). Set the factor to `0` or blank to disable. If the
+  CPU temperature is unavailable, that reading is stored raw. The raw
+  temperature is exposed as `sensor_temperature_raw_celsius`. The old
+  `TEMP_COMPENSATION_FACTOR` fixed offset still works but is
+  deprecated. **Existing rows are uncompensated**, so expect a step
+  change in temperature/humidity at upgrade; calibrate the factor
+  against a reference thermometer (see Readme).
 - **Health recovers.** `sensor_logger_health` returns to 1 after a
   successful reading/insert instead of staying 0 forever after one failure.
   New `sensor_last_success_timestamp_seconds` gauge; reading counters
@@ -80,8 +93,9 @@ will surprise anyone relying on the old behaviour.
 - Batch-insert detail moved to `DEBUG` logging.
 - Optional `PMS_READING_INTERVAL_SECONDS` to sample the PMS5003 less often
   (fan/laser life; `NULL` particulates in between) and
-  `TEMP_COMPENSATION_FACTOR` to offset BME280 self-heating (a fixed offset —
-  approximate, tune against a reference thermometer).
+  CPU-temperature compensation of the BME280 (see Correctness above;
+  replaces the fixed-offset approach, which is kept as a deprecated
+  option).
 - Documentation for moving MariaDB/Grafana/Prometheus off the Pi, including
   why the loopback-only metrics endpoint must not simply be opened up.
 

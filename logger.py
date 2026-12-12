@@ -27,6 +27,16 @@ Design notes (version 1.2.0)
   readings are dropped, logged and counted rather than growing memory
   without bound. No fabricated values (clamped boundaries, ``0.0`` for a
   failed PMS5003/CPU read) are ever stored.
+* BME280 temperature is compensated for CPU/HAT self-heating by
+  default: corrected = raw - (smoothed_cpu_temp - raw) /
+  CPU_TEMP_COMPENSATION_FACTOR (default 2.25, the factor used in
+  Pimoroni's Enviro+ examples; 0 or blank disables). Relative humidity
+  is re-expressed at the corrected temperature (Magnus formula) so DB,
+  Grafana and Prometheus all see consistent values. If the CPU
+  temperature is unavailable the raw values are stored uncompensated.
+  The old TEMP_COMPENSATION_FACTOR fixed offset still works but is
+  deprecated; do not normally use both. Existing rows are
+  uncompensated, so expect a step change at upgrade.
 * Async mode is kept: sensor reads and DB work run in a bounded
   ``ThreadPoolExecutor``; the event loop only schedules. Shutdown sets a
   stop event from the signal handler and nothing else; loops notice it,
@@ -45,6 +55,7 @@ import socket
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dt_time, timedelta, timezone
@@ -86,7 +97,18 @@ DEFAULT_PROMETHEUS_PORT = 8000
 DEFAULT_PROMETHEUS_BIND_ADDRESS = "127.0.0.1"
 DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_SECONDS = 20
 DEFAULT_ASYNC_EXECUTOR_WORKERS = 2
+# Deprecated fixed offset in degrees C (see CPU compensation below).
 DEFAULT_TEMP_COMPENSATION_FACTOR = 0.0
+# CPU-temperature compensation for BME280 self-heating:
+#   corrected = raw - (smoothed_cpu_temp - raw) / factor
+# 2.25 is the factor in Pimoroni's Enviro+ examples; calibrate against a
+# reference thermometer. 0 (or blank) disables compensation.
+DEFAULT_CPU_TEMP_COMPENSATION_FACTOR = 2.25
+# Moving-average window (samples) for the CPU temperature used in the
+# compensation, so CPU load spikes do not jitter the corrected value.
+# 1 disables smoothing. At the default 60s interval, 5 samples span
+# about 5 minutes.
+DEFAULT_CPU_TEMP_SMOOTHING_WINDOW = 5
 
 # Cap for exponential backoff so a long DB outage does not push retries
 # hours into the future; the queue bound is what protects memory.
@@ -298,6 +320,8 @@ _CONFIG_ENV_VARS = (
     "PMS_READING_INTERVAL", "PMS_INTERVAL_SECONDS", "PMS_READ_INTERVAL",
     "SENSOR_RETRY_ATTEMPTS", "RETRY_DELAY_SECONDS",
     "TEMP_COMPENSATION_FACTOR", "TEMPERATURE_COMPENSATION_FACTOR",
+    "CPU_TEMP_COMPENSATION_FACTOR", "CPU_TEMPERATURE_COMPENSATION_FACTOR",
+    "CPU_TEMP_SMOOTHING_WINDOW",
     "RETENTION_DAYS", "USE_ASYNC", "ENABLE_PROMETHEUS", "PROMETHEUS_PORT",
     "PROMETHEUS_BIND_ADDRESS", "LOG_LEVEL", "LOG_FILE", "LOG_TO_FILE",
     "LOG_TO_CONSOLE", "LOG_MAX_BYTES", "LOG_BACKUP_COUNT",
@@ -328,9 +352,16 @@ class Config:
     pms_reading_interval_seconds: int = 0
     sensor_retry_attempts: int = DEFAULT_SENSOR_RETRY_ATTEMPTS
     retry_delay_seconds: float = float(DEFAULT_RETRY_DELAY_SECONDS)
-    # Degrees C subtracted from the BME280 temperature to offset CPU/HAT
-    # self-heating: corrected = raw - temp_compensation_factor.
+    # Deprecated fixed offset, degrees C subtracted from the BME280
+    # temperature after CPU compensation. Prefer
+    # cpu_temp_compensation_factor; do not normally use both.
     temp_compensation_factor: float = DEFAULT_TEMP_COMPENSATION_FACTOR
+    # Divisor for CPU-temperature compensation (see defaults above).
+    # 0 disables compensation.
+    cpu_temp_compensation_factor: float = (
+        DEFAULT_CPU_TEMP_COMPENSATION_FACTOR
+    )
+    cpu_temp_smoothing_window: int = DEFAULT_CPU_TEMP_SMOOTHING_WINDOW
     retention_days: int = DEFAULT_RETENTION_DAYS
     use_async: bool = False
     enable_prometheus: bool = False
@@ -391,6 +422,78 @@ def load_config(force_reload=False):
         _config_cache["fingerprint"] = fingerprint
         _config_cache["config"] = config
         return config
+
+
+def _get_cpu_temp_compensation_factor():
+    """Parse CPU_TEMP_COMPENSATION_FACTOR.
+
+    Unset -> default 2.25. Blank or 0 -> disabled (0.0). Otherwise the
+    factor must be between 0.5 and 20: smaller values would apply an
+    implausibly large correction, larger ones do almost nothing, and
+    both usually mean a typo. Invalid values raise ValueError naming
+    the variable, consistent with the other config parsing.
+    """
+    for name in ("CPU_TEMP_COMPENSATION_FACTOR",
+                 "CPU_TEMPERATURE_COMPENSATION_FACTOR"):
+        raw = os.getenv(name)
+        if raw is not None:
+            if raw.strip() == "":
+                return 0.0  # explicitly blank = disabled
+            break
+    else:
+        return DEFAULT_CPU_TEMP_COMPENSATION_FACTOR
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        raise ValueError(
+            f"Environment variable {name}={raw!r} is not a valid number"
+        ) from None
+    if not math.isfinite(value):
+        raise ValueError(
+            f"Environment variable {name}={raw!r} must be finite"
+        )
+    if value == 0:
+        return 0.0
+    if not 0.5 <= value <= 20.0:
+        raise ValueError(
+            f"Environment variable {name}={value} is out of range: "
+            "use 0 (or blank) to disable CPU temperature compensation, "
+            "or a factor between 0.5 and 20 (default 2.25)"
+        )
+    return value
+
+
+def _saturation_vapour_pressure_hpa(temperature_c):
+    """Saturation vapour pressure over water (Magnus formula), hPa."""
+    return 6.112 * math.exp(
+        (17.67 * temperature_c) / (temperature_c + 243.5)
+    )
+
+
+def compensate_temperature(raw_temperature, cpu_temperature, factor):
+    """BME280 temperature corrected for CPU/HAT self-heating.
+
+    corrected = raw - (cpu - raw) / factor, as in Pimoroni's Enviro+
+    examples. Caller guarantees finite inputs and factor > 0.
+    """
+    return raw_temperature - (cpu_temperature - raw_temperature) / factor
+
+
+def correct_humidity(humidity_percent, raw_temperature,
+                     corrected_temperature):
+    """Re-express relative humidity at the corrected temperature.
+
+    The BME280 measures RH at its (self-heated) raw temperature. The
+    actual vapour pressure is unchanged, so RH at the corrected
+    temperature is RH_raw * es(raw) / es(corrected) with es from the
+    Magnus formula. Cooling the temperature raises RH. Result is
+    clamped to 0-100.
+    """
+    corrected = humidity_percent * (
+        _saturation_vapour_pressure_hpa(raw_temperature)
+        / _saturation_vapour_pressure_hpa(corrected_temperature)
+    )
+    return max(0.0, min(100.0, corrected))
 
 
 def _parse_config():
@@ -482,6 +585,11 @@ def _parse_config():
         temp_compensation_factor=_get_float_env(
             "TEMP_COMPENSATION_FACTOR", DEFAULT_TEMP_COMPENSATION_FACTOR,
             -20.0, 20.0, aliases=("TEMPERATURE_COMPENSATION_FACTOR",),
+        ),
+        cpu_temp_compensation_factor=_get_cpu_temp_compensation_factor(),
+        cpu_temp_smoothing_window=_get_int_env(
+            "CPU_TEMP_SMOOTHING_WINDOW",
+            DEFAULT_CPU_TEMP_SMOOTHING_WINDOW, 1, 60,
         ),
         retention_days=_get_int_env(
             "RETENTION_DAYS", DEFAULT_RETENTION_DAYS, 0, 3650
@@ -624,7 +732,11 @@ _METRIC_DEFS = (
 )
 
 _GAUGE_DEFS = {
-    "temperature": ("sensor_temperature_celsius", "Temperature in °C"),
+    "temperature": ("sensor_temperature_celsius",
+                    "Temperature in °C (CPU-compensated)"),
+    "temperature_raw": ("sensor_temperature_raw_celsius",
+                        "Raw BME280 temperature in °C, before "
+                        "CPU compensation"),
     "pressure": ("sensor_pressure_hpa", "Pressure in hPa"),
     "humidity": ("sensor_humidity_percent", "Relative humidity in %"),
     "light": ("sensor_light_lux", "Light level in lux"),
@@ -705,6 +817,8 @@ _CONFIG_ATTRS = {
     "USE_ASYNC": "use_async",
     "ENABLE_PROMETHEUS": "enable_prometheus",
     "TEMP_COMPENSATION_FACTOR": "temp_compensation_factor",
+    "CPU_TEMP_COMPENSATION_FACTOR": "cpu_temp_compensation_factor",
+    "CPU_TEMP_SMOOTHING_WINDOW": "cpu_temp_smoothing_window",
     "PMS_READING_INTERVAL_SECONDS": "pms_reading_interval_seconds",
 }
 
@@ -783,6 +897,16 @@ class EnviroSensorLogger:
             self.config.pms_reading_interval_seconds
         )
         self.temp_compensation_factor = self.config.temp_compensation_factor
+        self.cpu_temp_compensation_factor = (
+            self.config.cpu_temp_compensation_factor
+        )
+        self.cpu_temp_smoothing_window = (
+            self.config.cpu_temp_smoothing_window
+        )
+        # Recent CPU temperatures for the compensation moving average.
+        self._cpu_temp_history = deque(
+            maxlen=self.cpu_temp_smoothing_window
+        )
         self.running = False
         self.sensors_initialized = False
         self.async_loop = None
@@ -1127,15 +1251,7 @@ class EnviroSensorLogger:
         raw.update(self._read_pms())
         raw["cpu_temp"] = self._read_cpu_temp()
 
-        # Temperature compensation for CPU/HAT self-heating:
-        # corrected = raw - TEMP_COMPENSATION_FACTOR (degrees C, default
-        # 0.0 = no compensation). Applied before range validation.
-        if raw["temperature"] is not None and self.temp_compensation_factor:
-            try:
-                raw["temperature"] = float(raw["temperature"]) - \
-                    self.temp_compensation_factor
-            except (TypeError, ValueError):
-                pass  # validation below rejects non-numeric values
+        raw_temperature = self._apply_temperature_compensation(raw)
 
         cleaned = self.validate_sensor_data(raw)
         if cleaned is None:
@@ -1150,9 +1266,85 @@ class EnviroSensorLogger:
             value = cleaned.get(field_name)
             if value is not None:
                 gauges[field_name].set(value)
+        if raw_temperature is not None:
+            gauges["temperature_raw"].set(raw_temperature)
         metrics["SENSOR_READINGS_SUCCESS"].inc()
         self._mark_success()
         return cleaned
+
+    def _smoothed_cpu_temperature(self, cpu_temperature):
+        """Moving average of recent CPU temperatures, or None.
+
+        Only finite, in-range CPU readings enter the history. If this
+        cycle's CPU read failed, returns None (the caller then stores
+        the raw temperature uncompensated rather than compensating
+        against a stale CPU temperature), but the history is kept for
+        the next successful read.
+        """
+        if not self._is_valid_measurement("cpu_temp", cpu_temperature):
+            return None
+        self._cpu_temp_history.append(float(cpu_temperature))
+        return sum(self._cpu_temp_history) / len(self._cpu_temp_history)
+
+    @staticmethod
+    def _is_valid_measurement(field_name, value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        value = float(value)
+        minimum, maximum = SENSOR_RANGES[field_name]
+        return math.isfinite(value) and minimum <= value <= maximum
+
+    def _apply_temperature_compensation(self, raw):
+        """Compensate raw temperature/humidity in place; return raw temp.
+
+        corrected = raw - (smoothed_cpu - raw) / factor, then the
+        deprecated fixed TEMP_COMPENSATION_FACTOR offset if set.
+        Humidity is re-expressed at the corrected temperature (Magnus).
+        Applied before validation/storage/metrics so every consumer
+        sees the same values. Returns the valid raw temperature (for
+        the raw gauge), or None if the raw temperature is not a valid
+        measurement (validation below then records NULL; an invalid
+        raw value is never "compensated" into range). If compensation
+        is enabled but the CPU temperature is unavailable, the raw
+        values are left uncompensated (never fabricated).
+        """
+        raw_temperature = raw.get("temperature")
+        if not self._is_valid_measurement("temperature", raw_temperature):
+            return None
+        raw_temperature = float(raw_temperature)
+        corrected = raw_temperature
+
+        factor = self.cpu_temp_compensation_factor
+        if factor:
+            smoothed_cpu = self._smoothed_cpu_temperature(
+                raw.get("cpu_temp")
+            )
+            if smoothed_cpu is None:
+                logger.debug(
+                    "CPU temperature unavailable; storing raw BME280 "
+                    "temperature %.2f °C uncompensated", raw_temperature,
+                )
+            else:
+                corrected = compensate_temperature(
+                    raw_temperature, smoothed_cpu, factor
+                )
+        if self.temp_compensation_factor:
+            corrected -= self.temp_compensation_factor
+
+        if corrected != raw_temperature:
+            humidity = raw.get("humidity")
+            if self._is_valid_measurement("humidity", humidity):
+                raw["humidity"] = correct_humidity(
+                    float(humidity), raw_temperature, corrected
+                )
+            raw["temperature"] = corrected
+            logger.debug(
+                "Temperature compensation: raw %.2f °C -> %.2f °C "
+                "(factor %s, offset %s)",
+                raw_temperature, corrected, factor,
+                self.temp_compensation_factor,
+            )
+        return raw_temperature
 
     def _read_bme280(self):
         try:

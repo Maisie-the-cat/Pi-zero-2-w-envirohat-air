@@ -24,6 +24,7 @@ visualisation.
 - [Installation](#installation)
 - [Configuration](#configuration)
 - [Usage](#usage)
+- [Temperature Compensation](#temperature-compensation)
 - [Failure Policy and Shutdown](#failure-policy-and-shutdown)
 - [Async Mode](#async-mode)
 - [Prometheus Metrics](#prometheus-metrics)
@@ -59,8 +60,9 @@ Prometheus endpoint exposes logger health and current values.
   default 1000, drop-oldest) with exponential backoff and jitter on retries.
 - Per-sensor failure isolation: NaN/inf and out-of-range values become
   `NULL`, one dead sensor does not lose the rest of the reading.
-- Optional PMS5003 sampling interval (fan/laser life) and BME280 temperature
-  compensation for CPU/HAT self-heating.
+- Optional PMS5003 sampling interval (fan/laser life) and BME280
+  CPU-temperature compensation for HAT self-heating (on by default,
+  factor 2.25), with humidity corrected to match.
 - Optional Prometheus metrics on `127.0.0.1` only, including health and
   last-successful-reading gauges.
 - Optional async mode (default off; see [Async Mode](#async-mode) for what it
@@ -153,7 +155,9 @@ Booleans accept `1/true/yes/on` and `0/false/no/off` (case-insensitive).
 | `PMS_TIMEOUT_SECONDS` | `5` | PMS5003 read timeout in seconds. |
 | `SENSOR_RETRY_ATTEMPTS` | `3` | Sensor initialisation retry attempts. |
 | `RETRY_DELAY_SECONDS` | `10` | Delay between sensor retry attempts / after unexpected loop errors. |
-| `TEMP_COMPENSATION_FACTOR` | `0.0` | Degrees °C subtracted from the BME280 temperature to offset CPU/HAT self-heating. Tune against a reference thermometer; roughly 1.0–3.0 is typical for a HAT stacked on a Pi Zero. It is a fixed offset, so it will be wrong by varying amounts as CPU load and airflow change — treat compensated temperature as approximate. |
+| `CPU_TEMP_COMPENSATION_FACTOR` | `2.25` | Divisor for CPU-temperature compensation of the BME280: `corrected = raw − (smoothed_cpu − raw) / factor`. `0` or blank disables. See [Temperature Compensation](#temperature-compensation). |
+| `CPU_TEMP_SMOOTHING_WINDOW` | `5` | Moving-average window (samples, 1–60) for the CPU temperature used in compensation. `1` disables smoothing. |
+| `TEMP_COMPENSATION_FACTOR` | `0.0` | **Deprecated** fixed offset in °C, subtracted after CPU compensation. Leave at `0.0`; do not normally use both. |
 | `RETENTION_DAYS` | `0` | Delete raw readings older than this many days. `0` = keep forever (default). See [retention](#database-schema-retention-and-rollup). |
 | `USE_ASYNC` | `false` | Async mode. Default off; see [Async Mode](#async-mode). |
 | `ENABLE_PROMETHEUS` | `false` | Enable the Prometheus metrics endpoint (loopback only). |
@@ -195,6 +199,66 @@ journalctl -u sensor-logger.service -f
 
 Under systemd the console log already lands in the journal, so the unit turns
 file logging off to avoid writing everything twice.
+
+## Temperature Compensation
+
+The Enviro+ HAT sits directly on the Pi, so the BME280 is warmed by the
+CPU and reads several degrees above room temperature. The logger
+compensates using the CPU temperature (read from
+`/sys/class/thermal/thermal_zone0/temp`, the same value stored in
+`cpu_temp`):
+
+```
+corrected = raw - (smoothed_cpu_temp - raw) / CPU_TEMP_COMPENSATION_FACTOR
+```
+
+This is the approach in Pimoroni's Enviro+ examples. Details:
+
+- **Default factor 2.25.** Larger factor = smaller correction. `0` or a
+  blank value disables compensation; the factor must otherwise be
+  between 0.5 and 20 or startup fails naming the variable.
+- **Smoothing:** the CPU temperature is averaged over the last
+  `CPU_TEMP_SMOOTHING_WINDOW` samples (default 5; about 5 minutes at a
+  60 s interval) so CPU load spikes do not jitter the corrected value.
+  `1` disables smoothing.
+- **Humidity** is measured at the raw (warm) temperature, so it is
+  re-expressed at the corrected temperature using the Magnus formula
+  (actual vapour pressure is unchanged; cooler air means higher
+  relative humidity), clamped to 0–100 %. The stored `temperature` and
+  `humidity`, Grafana and the Prometheus gauges therefore all agree.
+- **CPU temperature unavailable** (read failure, stored as `NULL`): that
+  reading's temperature and humidity are stored raw and uncompensated —
+  never compensated against a stale or fabricated CPU temperature.
+- The raw BME280 temperature is not stored in the database, but is
+  exposed as the `sensor_temperature_raw_celsius` Prometheus gauge;
+  `sensor_temperature_celsius` is the compensated value.
+- The old `TEMP_COMPENSATION_FACTOR` fixed offset still works
+  (subtracted after CPU compensation) but is deprecated. Do not
+  normally use both.
+- **Existing rows are uncompensated** (or fixed-offset compensated), so
+  expect a step change in temperature and humidity when you upgrade.
+  That discontinuity is real: the old values were biased warm/dry.
+
+### Calibrating the factor
+
+The default is a starting point, not a guarantee — case, airflow and
+CPU load all change the coupling. To calibrate:
+
+1. Put a reference thermometer next to the Pi (same height, out of
+   direct sun/draughts) and let everything settle for at least
+   30 minutes at a typical CPU load.
+2. Note the reference temperature, the raw temperature
+   (`sensor_temperature_raw_celsius`, or temporarily set
+   `CPU_TEMP_COMPENSATION_FACTOR=0`) and the CPU temperature.
+3. Solve for the factor:
+   `factor = (cpu_temp - raw) / (raw - reference)`.
+   Example: CPU 45 °C, raw 25 °C, reference 21 °C gives
+   `20 / 4 = 5.0` — a much smaller correction than the default, as
+   happens with good airflow or a heatsink/fan.
+4. Set `CPU_TEMP_COMPENSATION_FACTOR` to that value, restart, and
+   re-check over a day against the reference at different CPU loads.
+   Adjust in small steps; if the corrected value tracks CPU load, the
+   factor is too small (over-correcting).
 
 ## Failure Policy and Shutdown
 
@@ -260,7 +324,7 @@ curl http://localhost:8000/metrics
 | `db_inserts_total` | Counter | Rows inserted |
 | `db_inserts_failed_total` | Counter | Rows in failed insert batches |
 | `db_connection_retries_total` | Counter | Database connection retries |
-| `sensor_temperature_celsius`, `sensor_pressure_hpa`, `sensor_humidity_percent`, `sensor_light_lux`, `sensor_gas_oxidising`, `sensor_gas_reducing`, `sensor_gas_nh3`, `sensor_pm1_ugm3`, `sensor_pm25_ugm3`, `sensor_pm10_ugm3`, `sensor_cpu_temperature_celsius` | Gauge | Current sensor values (not updated for a `NULL` field) |
+| `sensor_temperature_celsius` (compensated), `sensor_temperature_raw_celsius` (raw BME280), `sensor_pressure_hpa`, `sensor_humidity_percent`, `sensor_light_lux`, `sensor_gas_oxidising`, `sensor_gas_reducing`, `sensor_gas_nh3`, `sensor_pm1_ugm3`, `sensor_pm25_ugm3`, `sensor_pm10_ugm3`, `sensor_cpu_temperature_celsius` | Gauge | Current sensor values (not updated for a `NULL` field) |
 
 Scrape config (Prometheus on the Pi):
 
@@ -334,9 +398,9 @@ first run matches it, and a test asserts the two agree.
 |--------|------|-------|
 | `id` | `BIGINT UNSIGNED` | Auto-increment primary key |
 | `timestamp` | `DATETIME NOT NULL` | **UTC** time the reading was taken; the table's only index (`idx_sensor_readings_timestamp`) |
-| `temperature` | `FLOAT NULL` | °C (after optional compensation) |
+| `temperature` | `FLOAT NULL` | °C, CPU-compensated (raw value is not stored; see `sensor_temperature_raw_celsius` gauge) |
 | `pressure` | `FLOAT NULL` | hPa |
-| `humidity` | `FLOAT NULL` | % RH |
+| `humidity` | `FLOAT NULL` | % RH, re-expressed at the compensated temperature |
 | `light` | `FLOAT NULL` | lux |
 | `oxidised` | `FLOAT NULL` | Gas resistance |
 | `reduced` | `FLOAT NULL` | Gas resistance |
@@ -458,9 +522,12 @@ cover it.
    loopback-only: use an SSH tunnel from another machine.
 5. **Grafana charts offset by hours** — timestamps are UTC; see the Grafana
    timezone step above.
-6. **Temperature reads high** — CPU/HAT self-heating. Set
-   `TEMP_COMPENSATION_FACTOR` against a reference thermometer, and/or improve
-   airflow; a fixed offset is approximate.
+6. **Temperature reads high or low** — CPU/HAT self-heating. Compensation
+   is on by default (`CPU_TEMP_COMPENSATION_FACTOR=2.25`); calibrate the
+   factor against a reference thermometer (see
+   [Temperature Compensation](#temperature-compensation)), and/or improve
+   airflow. Compare `sensor_temperature_raw_celsius` with
+   `sensor_temperature_celsius` in Prometheus to see the correction.
 7. **Particulates are `NULL` most of the time** — expected if
    `PMS_READING_INTERVAL_SECONDS` is set larger than `READING_INTERVAL`.
 8. **Import errors** — activate the venv and reinstall:
