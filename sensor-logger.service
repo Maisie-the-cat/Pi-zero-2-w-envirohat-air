@@ -1,31 +1,68 @@
+# Enviro+ Air HAT Sensor Logger systemd unit (version 1.2.0)
+#
+# setup.sh installs this file and rewrites User= and the
+# /home/pi/Pi-zero-2-w-envirohat-air paths below to the actual service user
+# and checkout directory. If you install it by hand, edit those yourself:
+#   sudo cp sensor-logger.service /etc/systemd/system/
+#   sudo cp .env /etc/sensor-logger.env && sudo chmod 600 /etc/sensor-logger.env
+#   sudo systemctl daemon-reload && sudo systemctl enable --now sensor-logger
+
 [Unit]
 Description=Enviro+ Air HAT Sensor Logger
-After=network.target mysql.service mariadb.service
-Wants=network.target mysql.service mariadb.service
+# Only MariaDB is listed: naming both mysql.service and mariadb.service
+# makes systemd try to start a unit that does not exist on most installs.
+# If you run Oracle MySQL instead of MariaDB, replace mariadb.service with
+# mysql.service in both lines.
+After=network-online.target mariadb.service
+Wants=network-online.target mariadb.service
+# Give up after 5 failures in 5 minutes instead of restart-looping forever
+# (e.g. with a wrong DB password) and filling the journal/SD card.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
+# Rewritten by setup.sh to the user who ran it.
 User=pi
+# The Enviro+ needs I2C, SPI and GPIO device access. Raspberry Pi OS
+# creates these groups; the service user must also be a member for
+# interactive runs (sudo usermod -aG i2c,spi,gpio <user>).
+# NOTE: systemd refuses to start the unit if a listed group does not exist
+# (there is no "ignore if missing" prefix for SupplementaryGroups), so on a
+# system without one of these groups, remove it from this line. Check with:
+#   getent group i2c spi gpio
+SupplementaryGroups=i2c spi gpio
+# Rewritten by setup.sh to the checkout directory.
 WorkingDirectory=/home/pi/Pi-zero-2-w-envirohat-air
 
-# Environment variables (create /etc/sensor-logger.env with actual values)
+# Environment variables (setup.sh copies .env here, mode 600)
 EnvironmentFile=/etc/sensor-logger.env
+# Under systemd, console output already goes to the journal. Turning file
+# logging off here avoids writing every line twice (journal + rotating
+# file on the SD card). setup.sh also sets these in /etc/sensor-logger.env
+# so the intent survives regardless of Environment/EnvironmentFile order.
+Environment=LOG_TO_FILE=false
+Environment=LOG_TO_CONSOLE=true
 
-# Use the virtual environment Python
+# Use the virtual environment Python (path rewritten by setup.sh)
 ExecStart=/home/pi/Pi-zero-2-w-envirohat-air/venv/bin/python /home/pi/Pi-zero-2-w-envirohat-air/logger.py
 
-# Restart configuration
-Restart=always
+# Restart on failure only (a clean stop stays stopped), with the start
+# limit in [Unit] above preventing a rapid restart loop.
+Restart=on-failure
 RestartSec=10
 
-# Process management
+# Process management: logger flushes its batch on SIGTERM; 30s is ample.
 TimeoutStopSec=30
 KillMode=process
 
-# Security
+# Hardening that does not break I2C/SPI/GPIO access.
+# Do NOT add PrivateDevices= or ProtectHome= here: the first hides
+# /dev/i2c-*, /dev/spidev* and /dev/gpiomem, the second hides the checkout
+# in the service user's home directory.
+NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
-NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target
