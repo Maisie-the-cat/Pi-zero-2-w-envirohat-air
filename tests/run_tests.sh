@@ -35,7 +35,7 @@ fi
 
 echo "Running tests for Enviro+ Air HAT Logger (no hardware/MySQL/network)..."
 # Extra arguments are passed through, e.g. ./tests/run_tests.sh -k queue -q
-if [ "$#" -gt 0 ]; then
+if [[ "$#" -gt 0 ]]; then
     exec "$PYTHON" -m pytest tests/ "$@"
 else
     exec "$PYTHON" -m pytest tests/ -v --tb=short

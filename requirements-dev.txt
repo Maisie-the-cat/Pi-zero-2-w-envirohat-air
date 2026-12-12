@@ -2,7 +2,7 @@
 # Unit tests need no MySQL server, Raspberry Pi hardware, or network access:
 # hardware libraries are stubbed in tests/conftest.py and the database is mocked.
 # Runtime versions mirror requirements.txt; keep them in sync when bumping.
-pytest==8.3.5
+pytest==9.0.3
 python-dotenv==1.2.4
 prometheus-client==0.26.0
 mysql-connector-python==26.10.0
