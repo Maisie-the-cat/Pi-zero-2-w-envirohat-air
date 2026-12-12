@@ -38,14 +38,15 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            requirements-dev.txt
+          cache-dependency-path: requirements-lock.txt
 
+      # Hash-pinned lockfile + binary wheels only: resolved versions are
+      # locked (requirements-lock.txt) and no package setup scripts run.
       - name: Install runtime and test dependencies
         run: >-
           python -m pip install --disable-pip-version-check
-          -r requirements.txt -r requirements-dev.txt
+          --only-binary=:all: --require-hashes
+          -r requirements-lock.txt
 
       - name: Byte-compile all Python
         run: python -m compileall -q logger.py tests
@@ -53,7 +54,9 @@ jobs:
       - name: Run unit tests
         env:
           PYTHON: python
-        run: ./tests/run_tests.sh
+        # Invoke via bash: file modes are not preserved by every push
+        # route, so the executable bit cannot be relied on in CI.
+        run: bash tests/run_tests.sh
 
   shellcheck:
     name: ShellCheck

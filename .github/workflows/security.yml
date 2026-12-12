@@ -42,18 +42,17 @@ jobs:
         # test) are expected in test code; everything else still fails CI.
         run: bandit -r logger.py tests/ -q --skip B101,B404,B603
 
-      # Audit transitive dependencies too (no --no-deps): a vulnerable
-      # transitive pin is still a vulnerability. Runtime and dev
-      # requirements resolve fine on x86 CI. The hardware requirements
-      # cannot be resolved off a Pi (RPi.GPIO & friends are Pi-only), so
-      # those pinned direct dependencies are audited with --no-deps and
-      # their transitive tree is covered by Dependabot instead.
+      # Audit transitive dependencies too: a vulnerable transitive pin is
+      # still a vulnerability. requirements-lock.txt is hash-pinned with
+      # every transitive version locked, so pip-audit can audit it with
+      # --disable-pip (which refuses unhashed files when resolving deps).
+      # The hardware requirements cannot be resolved off a Pi (RPi.GPIO &
+      # friends are Pi-only), so those pinned direct dependencies are
+      # audited with --no-deps and their transitive tree is covered by
+      # Dependabot instead.
       - name: Audit pinned dependencies (including transitive)
         run: |
-          pip-audit -r requirements.txt --disable-pip --strict
-          if [ -f requirements-dev.txt ]; then
-            pip-audit -r requirements-dev.txt --disable-pip --strict
-          fi
+          pip-audit -r requirements-lock.txt --disable-pip --strict
           pip-audit -r requirements-hardware.txt --no-deps --disable-pip --strict
 
       - name: Scan for leaked secrets
