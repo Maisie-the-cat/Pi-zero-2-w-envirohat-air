@@ -1,0 +1,19 @@
+# Hardware dependencies for the Enviro+ Air HAT on a Raspberry Pi.
+#
+# Install on the Pi together with the runtime dependencies:
+#   pip install -r requirements.txt -r requirements-hardware.txt
+#
+# Do NOT install this file in CI or on a non-Pi machine: RPi.GPIO only
+# builds/works on Raspberry Pi hardware, and enviroplus pulls in further
+# Pi-only libraries (e.g. RPi.GPIO, spidev, ltr559, st7735) transitively.
+# RPi.GPIO is pinned explicitly below even though enviroplus depends on it,
+# so the version actually used is the one reviewed here rather than
+# whatever the transitive resolver picks.
+#
+# Versions are pinned exactly. Hash pinning is not used for the reasons
+# given in requirements.txt (per-platform wheels / source builds on ARM).
+bme280==0.7
+pms5003==1.0.1
+enviroplus==1.0.2
+smbus2==0.6.1
+RPi.GPIO==0.7.1
