@@ -33,8 +33,20 @@ jobs:
           python -m pip install --disable-pip-version-check --only-binary=:all:
           bandit==1.9.4 pip-audit==2.10.1
 
-      - name: Run Bandit
-        run: bandit -r logger.py -q
+      # Scan every Python file in the repo, not just logger.py.
+      # B101 (assert) and B404/B603 (subprocess in tests) are expected
+      # in test code; everything else still fails the audit.
+      - name: Run Bandit on all Python
+        run: bandit -r logger.py tests/ -q --skip B101,B404,B603
 
-      - name: Audit pinned dependencies
-        run: pip-audit -r requirements.txt --no-deps --disable-pip --strict
+      # Audit transitive dependencies too (no --no-deps) for the files
+      # that resolve on x86 CI. Hardware requirements are Pi-only and
+      # cannot be resolved here, so their pinned direct dependencies are
+      # audited with --no-deps; Dependabot covers their transitive tree.
+      - name: Audit pinned dependencies (including transitive)
+        run: |
+          pip-audit -r requirements.txt --disable-pip --strict
+          if [ -f requirements-dev.txt ]; then
+            pip-audit -r requirements-dev.txt --disable-pip --strict
+          fi
+          pip-audit -r requirements-hardware.txt --no-deps --disable-pip --strict

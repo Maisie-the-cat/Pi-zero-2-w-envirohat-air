@@ -2,10 +2,12 @@ name: Security notifications
 
 on:
   workflow_run:
+    # Only workflows that exist in this repo. CodeQL was listed here
+    # previously but there is no CodeQL workflow, so it could never fire;
+    # re-add it here if a CodeQL workflow is ever introduced.
     workflows:
       - Security scans
       - Weekly dependency audit
-      - CodeQL
     types: [completed]
   check_run:
     types: [completed]
@@ -30,10 +32,15 @@ jobs:
     if: >-
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion != 'success' &&
+       github.event.workflow_run.conclusion != 'cancelled' &&
+       github.event.workflow_run.conclusion != 'skipped') ||
       (github.event_name == 'check_run' &&
        github.event.check_run.name == 'SonarCloud Code Analysis' &&
-       github.event.check_run.conclusion != 'success')
+       github.event.check_run.conclusion != 'success' &&
+       github.event.check_run.conclusion != 'cancelled' &&
+       github.event.check_run.conclusion != 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -47,14 +54,20 @@ jobs:
             const securityLabels = ['security', 'security-audit'];
 
             async function findIssue(marker) {
-              const response = await github.rest.issues.listForRepo({
-                owner,
-                repo,
-                state: 'all',
-                labels: 'security',
-                per_page: 100,
-              });
-              return response.data.find((issue) => issue.body?.includes(marker));
+              // Paginate: with more than 100 security issues, a single
+              // page would miss the existing notification and create a
+              // duplicate every run.
+              const issues = await github.paginate(
+                github.rest.issues.listForRepo,
+                {
+                  owner,
+                  repo,
+                  state: 'all',
+                  labels: 'security',
+                  per_page: 100,
+                },
+              );
+              return issues.find((issue) => issue.body?.includes(marker));
             }
 
             async function notify({ marker, title, body, reopen = false }) {
@@ -93,7 +106,10 @@ jobs:
               }
             }
 
-            if (context.eventName === 'workflow_run') {
+            const ignoredConclusions = ['success', 'cancelled', 'skipped'];
+
+            if (context.eventName === 'workflow_run' &&
+                !ignoredConclusions.includes(context.payload.workflow_run.conclusion)) {
               const run = context.payload.workflow_run;
               const marker = `<!-- security-notification:workflow-run:${run.name}:${run.head_branch}:${run.head_sha} -->`;
               const title = `Security audit failed: ${run.name}`;
@@ -111,7 +127,8 @@ jobs:
               await notify({ marker, title, body });
             }
 
-            if (context.eventName === 'check_run') {
+            if (context.eventName === 'check_run' &&
+                !ignoredConclusions.includes(context.payload.check_run.conclusion)) {
               const check = context.payload.check_run;
               const marker = `<!-- security-notification:check-run:${check.name}:${check.head_sha} -->`;
               const body = [
