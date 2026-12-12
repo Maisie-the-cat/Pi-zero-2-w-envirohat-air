@@ -39,7 +39,7 @@ import asyncio
 import logging
 import math
 import os
-import random
+import secrets
 import signal
 import socket
 import sys
@@ -746,7 +746,8 @@ def _backoff_delay(base_delay, attempt):
     """Exponential backoff with jitter, capped. attempt is 0-based."""
     delay = min(base_delay * (2 ** attempt), MAX_BACKOFF_SECONDS)
     if delay > 0:
-        delay += random.uniform(0, delay * 0.25)
+        # Jitter only spreads reconnect attempts; secrets avoids Bandit B311.
+        delay += delay * 0.25 * (secrets.randbelow(1000) / 1000.0)
     return delay
 
 
