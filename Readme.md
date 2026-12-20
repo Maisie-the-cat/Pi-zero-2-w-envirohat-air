@@ -183,6 +183,8 @@ Booleans accept `1/true/yes/on` and `0/false/no/off` (case-insensitive).
 | `CALIBRATION_VERSION` | *(unset)* | Free-text label stored per row with the compensation factor (provenance). |
 | `ALTITUDE_METRES` | *(unset)* | Station altitude; enables the derived sea-level-pressure gauge. |
 | `PROMETHEUS_ALLOW_NON_LOOPBACK` | `false` | Must be `true` to bind metrics off loopback (unauthenticated endpoint). |
+| `BACKUP_DIR` | `./backups` | Where `backup.sh` writes dumps. Point it off the microSD card (USB/NAS/other machine); the script warns if it shares a filesystem with the checkout. |
+| `BACKUP_RETENTION_DAYS` | `30` | `backup.sh` deletes this database's dumps older than this after a successful backup. `0` disables pruning. |
 
 Never commit `.env`; it is already in `.gitignore`. The logger loads `.env`
 from beside `logger.py` (or `$ENV_FILE`), not the caller's cwd. Under systemd
@@ -217,6 +219,20 @@ The unit is `Type=notify` with `WatchdogSec=180`: the logger sends
 of hanging silently. Upgrade the unit and logger together.
 Under systemd the console log already lands in the journal, so the unit turns
 file logging off to avoid writing everything twice.
+
+### Backups
+
+`./backup.sh` writes a timestamped, gzipped `mysqldump` to `BACKUP_DIR`
+(default `./backups`), reading `DB_*` from `.env`. The dump lands in a
+`.partial` file first and is renamed only on success, so a failed run
+never leaves a truncated file that looks like a backup. After a
+successful backup, dumps older than `BACKUP_RETENTION_DAYS` (default 30,
+`0` disables) are pruned, so scheduled backups do not fill the card.
+Keep backups **off the microSD card** — set `BACKUP_DIR` to a USB drive,
+NAS mount or another machine; same-card backups do not survive card
+failure, and the script warns when `BACKUP_DIR` shares a filesystem with
+the checkout. Restore with
+`gunzip -c backups/sensor_data-YYYYmmdd-HHMMSS.sql.gz | mysql -u root -p sensor_data`.
 
 ## Temperature Compensation
 
