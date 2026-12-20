@@ -39,14 +39,17 @@ jobs:
       - name: Run Bandit on all Python
         run: bandit -r logger.py tests/ -q --skip B101,B404,B603
 
-      # Audit transitive dependencies too (no --no-deps) for the files
-      # that resolve on x86 CI. Hardware requirements are Pi-only and
-      # cannot be resolved here, so their pinned direct dependencies are
-      # audited with --no-deps; Dependabot covers their transitive tree.
+      # Audit transitive dependencies too: a vulnerable transitive pin is
+      # still a vulnerability. requirements-lock.txt is hash-pinned with
+      # every transitive version locked, so pip-audit can audit it with
+      # --disable-pip (which refuses unhashed requirements files such as
+      # requirements.txt / requirements-dev.txt when resolving deps --
+      # that refusal, not a vulnerability, caused issue #27). This mirrors
+      # the push/PR security workflow. The hardware requirements cannot be
+      # resolved off a Pi (RPi.GPIO & friends are Pi-only), so those pinned
+      # direct dependencies are audited with --no-deps and their transitive
+      # tree is covered by Dependabot instead.
       - name: Audit pinned dependencies (including transitive)
         run: |
-          pip-audit -r requirements.txt --disable-pip --strict
-          if [ -f requirements-dev.txt ]; then
-            pip-audit -r requirements-dev.txt --disable-pip --strict
-          fi
+          pip-audit -r requirements-lock.txt --disable-pip --strict
           pip-audit -r requirements-hardware.txt --no-deps --disable-pip --strict
