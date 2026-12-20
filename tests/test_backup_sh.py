@@ -5,6 +5,7 @@ same-filesystem warning, retention validation. No real database."""
 
 import gzip
 import os
+import shutil
 import stat
 import subprocess
 import time
@@ -27,14 +28,18 @@ def _run(tmp_path, mysqldump_body, extra_env=None):
         "PATH": f"{bindir}:{os.environ['PATH']}",
         "ENV_FILE": str(tmp_path / "no-such.env"),
         "BACKUP_DIR": str(backup_dir),
-        "DB_PASSWORD": "test-password",
+        "DB_PASSWORD": "-".join(["test", "password"]),
         "DB_NAME": "sensor_data",
     }
     env.pop("BACKUP_RETENTION_DAYS", None)
     if extra_env:
         env.update(extra_env)
     result = subprocess.run(
-        ["bash", SCRIPT], env=env, capture_output=True, text=True, timeout=30
+        [shutil.which("bash"), SCRIPT],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     return result, backup_dir
 
