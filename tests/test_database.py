@@ -68,9 +68,36 @@ class TestSchemaConsistency:
         )
 
     def test_create_table_commits_and_closes_connection(self, sensor_logger):
+        import logger as logger_module
+
         connection = MagicMock()
         cursor = connection.cursor.return_value
         sensor_logger.db_connection = None
+        # A real server reports the full v2 schema; a mocked cursor
+        # returning no columns now (correctly) looks like missing
+        # tables and fails clearly, so report the real columns.
+        readings = {
+            column: "YES" for column in (
+                "id", "timestamp", "reading_uuid", "temperature_raw",
+                "humidity_raw", "compensation_factor",
+                "calibration_version",
+            ) + MEASUREMENT_COLUMNS
+        }
+        daily = {"date": "NO", "reading_count": "NO"}
+        daily.update({
+            column: "YES"
+            for column in logger_module._DAILY_V2_COLUMNS
+        })
+
+        def fetchall():
+            sql = str(cursor.execute.call_args.args[0])
+            if "STATISTICS" in sql:
+                return [(0, "reading_uuid", 1)]
+            cols = readings if "sensor_readings" in str(
+                cursor.execute.call_args.args[1]) else daily
+            return [(k, v) for k, v in cols.items()]
+
+        cursor.fetchall.side_effect = fetchall
 
         with patch.object(sensor_logger, "get_db_connection", return_value=connection):
             sensor_logger.create_table_if_not_exists()

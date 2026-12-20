@@ -60,7 +60,8 @@ Prometheus endpoint exposes logger health and current values.
   drop-oldest) backed by a persistent on-disk spool (`sensor_spool.sqlite3`),
   so a power cut replays queued readings instead of losing them. Inserts are
   idempotent by `reading_uuid`; permanently rejected rows are dead-lettered
-  in the spool instead of blocking every later batch.
+  in the spool (bounded by `SPOOL_DEAD_LETTER_MAX`, oldest pruned) instead
+  of blocking every later batch.
 - Per-sensor failure isolation: NaN/inf and out-of-range values become
   `NULL`, one dead sensor does not lose the rest of the reading.
 - Optional PMS5003 sampling interval (fan/laser life) and BME280
@@ -179,8 +180,9 @@ Booleans accept `1/true/yes/on` and `0/false/no/off` (case-insensitive).
 | `SENSOR_READ_TIMEOUT_SECONDS` | `10` | Per-sensor read timeout; a hung sensor yields NULLs, never hangs the logger. |
 | `DB_SSL_MODE` | `disabled` | `disabled`/`preferred`/`required`/`verify_ca`/`verify_identity`. Use `required`+ when `DB_HOST` is not local (a warning is logged otherwise). |
 | `DB_SSL_CA` / `DB_SSL_CERT` / `DB_SSL_KEY` | *(unset)* | TLS CA / client certificate / key paths. CA is required for `verify_*` modes. |
-| `SPOOL_ENABLED` / `SPOOL_PATH` | `true` / `sensor_spool.sqlite3` | Persistent reading spool (power-loss replay, dead-letter store). |
-| `CALIBRATION_VERSION` | *(unset)* | Free-text label stored per row with the compensation factor (provenance). |
+| `SPOOL_ENABLED` / `SPOOL_PATH` | `true` / `sensor_spool.sqlite3` | Persistent reading spool (power-loss replay, dead-letter store). A relative `SPOOL_PATH` is anchored beside `logger.py`, not the caller's cwd, so manual runs and the service share one spool. |
+| `SPOOL_DEAD_LETTER_MAX` | `1000` | Dead-lettered readings kept in the spool for inspection; oldest pruned beyond the cap. |
+| `CALIBRATION_VERSION` | *(unset)* | Free-text label stored per row with the compensation factor (provenance). At most 64 characters; longer fails startup. |
 | `ALTITUDE_METRES` | *(unset)* | Station altitude; enables the derived sea-level-pressure gauge. |
 | `PROMETHEUS_ALLOW_NON_LOOPBACK` | `false` | Must be `true` to bind metrics off loopback (unauthenticated endpoint). |
 | `BACKUP_DIR` | `./backups` | Where `backup.sh` writes dumps. Point it off the microSD card (USB/NAS/other machine); the script warns if it shares a filesystem with the checkout. |
@@ -215,19 +217,31 @@ journalctl -u sensor-logger.service -f
 ```
 
 The unit is `Type=notify` with `WatchdogSec=180`: the logger sends
-`READY=1`/`WATCHDOG=1`, so a wedged process is restarted by systemd instead
-of hanging silently. Upgrade the unit and logger together.
+`READY=1` only after sensor init and the first usable reading, then
+`WATCHDOG=1` pings only while readings keep succeeding and the loop (or a
+bounded maintenance/migration/DB operation) keeps progressing. A hung
+sensor group blocks pings until its thread returns, so a wedged bus is
+restarted instead of pinging forever on the surviving sensors; a sensor
+that fails cleanly sets health to 0 but does not block pings. Long
+`READING_INTERVAL` waits and long maintenance/migration keep pinging, so
+they are not false-killed. Upgrade the unit and logger together.
 Under systemd the console log already lands in the journal, so the unit turns
 file logging off to avoid writing everything twice.
 
 ### Backups
 
 `./backup.sh` writes a timestamped, gzipped `mysqldump` to `BACKUP_DIR`
-(default `./backups`), reading `DB_*` from `.env`. The dump lands in a
-`.partial` file first and is renamed only on success, so a failed run
-never leaves a truncated file that looks like a backup. After a
+(default `./backups` beside the script), reading `DB_*` from `.env`;
+variables already exported in the environment take precedence over `.env`.
+The dump lands in a `mktemp`-created `.partial` file inside `BACKUP_DIR`
+first (a planted symlink is never followed) and is hard-linked to its
+final name only on success, so a failed run never leaves a truncated file
+that looks like a backup and a same-second rerun gets a suffixed name
+instead of overwriting. Passwords containing a newline are rejected
+(option-file injection); other special characters are escaped. After a
 successful backup, dumps older than `BACKUP_RETENTION_DAYS` (default 30,
-`0` disables) are pruned, so scheduled backups do not fill the card.
+`0` disables) are pruned, so scheduled backups do not fill the card; a
+pruning failure warns but does not fail the backup.
 Keep backups **off the microSD card** — set `BACKUP_DIR` to a USB drive,
 NAS mount or another machine; same-card backups do not survive card
 failure, and the script warns when `BACKUP_DIR` shares a filesystem with
@@ -306,16 +320,23 @@ CPU load all change the coupling. To calibrate:
   queued readings are dropped and the drop is logged/counted. Memory use is
   therefore bounded, but a long enough outage does lose the oldest data —
   that is the deliberate trade-off on a 512 MB Pi.
-- **Health:** `sensor_logger_health` goes to 0 on failures and recovers to 1
-  on the next successful reading/insert; `sensor_last_success_timestamp_seconds`
-  shows when the last good reading happened, which is the better alert signal.
+- **Health:** `sensor_logger_health` goes to 0 on failures — including
+  *partial* sensor death (one sensor down, the rest still recording; a
+  PMS5003 skipped by its sampling interval does not count) — and recovers
+  to 1 on the next fully successful reading/insert;
+  `sensor_last_success_timestamp_seconds` shows when the last good reading
+  happened, which is the better alert signal.
 - **Prometheus bind failure:** metrics are disabled for that run and the
   failure is logged. The logger never silently moves to a different port, so
   a scrape target either works at the configured port or is visibly down.
 - **Shutdown:** SIGTERM/SIGINT only set the stop flag (no database I/O inside
   the signal handler). The main loop then exits and the pending batch is
-  flushed — awaited in async mode — before connections close. A reading taken
-  but not yet batched is therefore written on a clean stop; queued readings survive
+  flushed — awaited in async mode — within one shared
+  `SHUTDOWN_FLUSH_TIMEOUT_SECONDS` budget that is enforced inside DB
+  setup retries, statement timeouts and insert splitting, not just
+  between attempts. Worker threads are daemon threads, so a wedged
+  sensor/DB call cannot block process exit. A reading taken but not yet
+  batched is therefore written on a clean stop; queued readings survive
   power loss via the spool and replay on the next start.
 
 ## Async Mode
@@ -327,8 +348,9 @@ store, then sleep — but the blocking sensor and database calls run in a
 thread-pool executor (`run_in_executor`) so the event loop itself is not
 blocked while they run, and the shutdown flush is awaited.
 
-Sensor groups themselves are read concurrently in both modes (each bounded
-by its timeout), so the PMS5003 serial read no longer blocks the I2C sensors.
+In both modes the BME280/light/gas group is read serially in one thread
+(they share the I2C bus), while the PMS5003 serial read and CPU
+temperature run in parallel with it, each group bounded by its timeout.
 What async does **not** do: make a
 single reading cycle faster. It can help only if database latency is high
 (e.g. MariaDB on another machine over a slow link) and you want the loop to
@@ -350,8 +372,8 @@ curl http://localhost:8000/metrics
 | Metric | Type | Description |
 |--------|------|-------------|
 | `sensor_logger_info` | Info | Version (1.3.0) and mode flags |
-| `sensor_logger_health` | Gauge | 1 only if sensors work **and** the database is not known-failing |
-| `sensor_logger_sensor_health` / `sensor_logger_db_health` | Gauge | Split health: last sensor read / last DB insert |
+| `sensor_logger_health` | Gauge | 1 only if every expected sensor worked **and** the database is not known-failing |
+| `sensor_logger_sensor_health` / `sensor_logger_db_health` | Gauge | Split health: last sensor read (0 on partial sensor death) / last DB insert |
 | `sensor_last_sensor_success_timestamp_seconds` / `sensor_last_db_success_timestamp_seconds` | Gauge | Split last-success times |
 | `sensor_last_success_by_sensor_timestamp_seconds{sensor}` | Gauge | Per-sensor last success (staleness alerting) |
 | `sensor_readings_queued` / `sensor_spool_pending_readings` | Gauge | Queue and spool depth |
@@ -454,11 +476,13 @@ first run matches it, and a test asserts the two agree.
 
 Measurement columns are nullable on purpose: `NULL` means "no data", whereas
 `0.0` would be a plausible-looking measurement that poisons averages. Indexes are timestamp plus the `reading_uuid` unique key. Schema v2
-migration is explicit (missing columns/index added, measurement columns made
-NULLable, version recorded in `sensor_schema_version`): import
-`connectDB.sql` as admin on upgrade, or the logger migrates itself if the
-runtime user has ALTER; if migration is needed but not permitted it fails
-clearly rather than drifting.
+migration is explicit (missing columns added in one multi-spec `ALTER`
+per table, measurement columns made NULLable, the `reading_uuid` index
+verified to be unique on that column and corrected if not, version
+recorded in `sensor_schema_version`): import `connectDB.sql` as admin on
+upgrade, or the logger migrates itself if the runtime user has ALTER; if
+a table is missing or migration is needed but not permitted it fails
+clearly at startup rather than drifting or failing every insert.
 
 ### Daily rollup
 
@@ -474,7 +498,9 @@ CALL rollup_sensor_daily_stats('2026-12-11');  -- a specific UTC date
 It is safe to re-run for a date. The logger itself backfills **every**
 missing completed day daily, before any retention pruning, so a Pi that was
 off for a weekend does not lose un-summarised days; the procedure remains for
-manual/cron use.
+manual/cron use. The backfill scan is range-based (index endpoints plus
+per-day timestamp-range probes), so it does not scan the whole readings
+table as it grows.
 
 ### Retention / downsampling
 
@@ -526,8 +552,10 @@ python3 -m pytest tests/ -q
 
 `run_tests.sh` never installs anything; if dependencies are missing it says
 so and prints the install commands. Coverage includes config validation,
-sensor-failure handling, per-reading timestamps, the bounded queue, shutdown
-flushing, health recovery, and schema consistency between `logger.py` and
+sensor-failure handling (including partial death and hung sensors),
+watchdog/READY gating, I2C serialisation, per-reading timestamps, the
+bounded queue and spool, shutdown flushing under its deadline, health
+recovery, `backup.sh`, and schema consistency between `logger.py` and
 `connectDB.sql`.
 
 GitHub Actions (`.github/workflows/ci.yml`) installs

@@ -166,14 +166,29 @@ class TestSpoolAndIdempotency:
 
 
 class TestRollupBackfill:
+    @staticmethod
+    def _range_query(first_day, last_day):
+        """_query_maintenance fake for the range-probing backfill."""
+        def query(sql, params, description):
+            if "MIN(timestamp)" in sql:
+                return [(
+                    datetime.combine(first_day, datetime.min.time()),
+                    datetime.combine(last_day, datetime.min.time()),
+                )]
+            if "FROM sensor_daily_stats" in sql:
+                return []  # no summaries yet
+            return [(1,)]  # day probe: readings exist
+        return query
+
     def test_backfill_then_prune_only_when_complete(self, sensor_logger):
         sensor_logger.db_pool = MagicMock()
-        days = [
-            (datetime.now(timezone.utc).date() - timedelta(days=n),)
-            for n in (3, 2, 1)
-        ]
-        with patch.object(sensor_logger, "_query_maintenance",
-                          return_value=days), \
+        today = datetime.now(timezone.utc).date()
+        with patch.object(
+                sensor_logger, "_query_maintenance",
+                side_effect=self._range_query(
+                    today - timedelta(days=3),
+                    today - timedelta(days=1),
+                )), \
                 patch.object(sensor_logger, "rollup_daily_stats") as roll, \
                 patch.object(sensor_logger, "cleanup_old_data") as clean:
             assert sensor_logger.maybe_run_maintenance() is True
@@ -182,15 +197,17 @@ class TestRollupBackfill:
 
     def test_incomplete_backfill_skips_pruning(self, sensor_logger):
         sensor_logger.db_pool = MagicMock()
-        many = [
-            (datetime.now(timezone.utc).date() - timedelta(days=n),)
-            for n in range(1, 400)
-        ]
-        with patch.object(sensor_logger, "_query_maintenance",
-                          return_value=many), \
-                patch.object(sensor_logger, "rollup_daily_stats"), \
+        today = datetime.now(timezone.utc).date()
+        with patch.object(
+                sensor_logger, "_query_maintenance",
+                side_effect=self._range_query(
+                    today - timedelta(days=400),
+                    today - timedelta(days=1),
+                )), \
+                patch.object(sensor_logger, "rollup_daily_stats") as roll, \
                 patch.object(sensor_logger, "cleanup_old_data") as clean:
             sensor_logger.maybe_run_maintenance()
+        assert roll.call_count == 366  # capped; more remain
         clean.assert_not_called()
 
 
@@ -229,13 +246,14 @@ class TestSchemaMigration:
         daily = {"date": "NO", "reading_count": "NO"}
 
         def fetchall():
-            sql = cursor.execute.call_args.args[0]
+            sql = str(cursor.execute.call_args.args[0])
+            if "STATISTICS" in sql:
+                return []  # no unique index yet
             cols = readings if "sensor_readings" in str(
                 cursor.execute.call_args.args[1]) else daily
             return [(k, v) for k, v in cols.items()]
 
         cursor.fetchall.side_effect = fetchall
-        cursor.fetchone.return_value = (0,)
         with patch.object(sensor_logger, "get_db_connection",
                           return_value=connection):
             sensor_logger.create_table_if_not_exists()

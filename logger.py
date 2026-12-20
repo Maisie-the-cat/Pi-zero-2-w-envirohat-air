@@ -38,11 +38,23 @@ Design notes (version 1.3.0)
   deprecated; do not normally use both. Existing rows are
   uncompensated, so expect a step change at upgrade.
 * Async mode is kept: sensor reads and DB work run in a bounded
-  ``ThreadPoolExecutor``; the event loop only schedules. Shutdown sets a
-  stop event from the signal handler and nothing else; loops notice it,
-  await in-flight work, flush once within a bounded budget
+  daemon-thread executor; the event loop only schedules. Shutdown sets
+  a stop event from the signal handler and nothing else; loops notice
+  it, flush once within one shared bounded budget
   (``SHUTDOWN_FLUSH_TIMEOUT_SECONDS``, default 20s, < systemd's 30s
-  default stop timeout) and close the pool exactly once.
+  stop timeout; enforced inside DB setup/insert work, not just
+  between retries) and close the pool exactly once. Daemon workers
+  mean a wedged sensor/DB thread can never block process exit.
+* The BME280/light/gas group shares the I2C bus and is read serially
+  in one thread; the PMS5003 (serial) and CPU temperature (sysfs) run
+  in parallel with it. A hung group yields NULLs, sets health to 0,
+  and blocks systemd watchdog pings until its thread returns, so a
+  wedged bus is restarted instead of pinging forever on the surviving
+  sensors. READY=1 is sent only after sensor init and the first
+  usable reading; pings then require recent reading success plus a
+  fresh loop heartbeat or a bounded, progressing activity
+  (maintenance/migration/DB work), so long reading intervals and long
+  maintenance are not false-killed.
 """
 
 import asyncio
@@ -51,6 +63,7 @@ import json
 import logging
 import math
 import os
+import queue
 import secrets
 import signal
 import socket
@@ -60,7 +73,8 @@ import threading
 import time
 import uuid
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from logging.handlers import RotatingFileHandler
@@ -109,6 +123,12 @@ DEFAULT_ASYNC_EXECUTOR_WORKERS = 2
 DEFAULT_DB_STATEMENT_TIMEOUT_SECONDS = 30
 DEFAULT_SENSOR_READ_TIMEOUT_SECONDS = 10.0
 DEFAULT_SPOOL_PATH = "sensor_spool.sqlite3"
+DEFAULT_SPOOL_DEAD_LETTER_MAX = 1000
+# systemd WatchdogSec is 180 in sensor-logger.service: ping at most
+# every 30s, and only while the loop heartbeat / a bounded activity
+# proves progress (see _watchdog_eligible).
+WATCHDOG_PING_INTERVAL_SECONDS = 30.0
+WATCHDOG_HEARTBEAT_STALE_SECONDS = 90.0
 SCHEMA_VERSION = 2
 PLACEHOLDER_DB_PASSWORDS = {
     "change_me", "your_secure_password", "password", "changeme",
@@ -418,6 +438,7 @@ _CONFIG_ENV_VARS = (
     "DB_STATEMENT_TIMEOUT_SECONDS", "SENSOR_READ_TIMEOUT_SECONDS",
     "DB_SSL_MODE", "DB_SSL_CA", "DB_SSL_CERT", "DB_SSL_KEY",
     "PROMETHEUS_ALLOW_NON_LOOPBACK", "SPOOL_ENABLED", "SPOOL_PATH",
+    "SPOOL_DEAD_LETTER_MAX",
     "CALIBRATION_VERSION", "ALTITUDE_METRES",
 )
 
@@ -479,6 +500,7 @@ class Config:
     prometheus_allow_non_loopback: bool = False
     spool_enabled: bool = True
     spool_path: str = DEFAULT_SPOOL_PATH
+    spool_dead_letter_max: int = DEFAULT_SPOOL_DEAD_LETTER_MAX
     calibration_version: str = None
     altitude_metres: float = None
 
@@ -648,6 +670,38 @@ def sea_level_pressure_hpa(pressure_hpa, temperature_c, altitude_metres):
         1.0 - (0.0065 * altitude_metres)
         / (temperature_c + 0.0065 * altitude_metres + 273.15)
     ) ** -5.257
+
+
+def _parse_spool_path():
+    """SPOOL_PATH, anchored beside logger.py when relative.
+
+    A relative path used to resolve against the caller's cwd, so a
+    manual run from another directory silently used a different spool
+    than the systemd service (WorkingDirectory=checkout) and replay
+    missed readings. Relative now means "beside logger.py", matching
+    .env loading; absolute paths are used as given.
+    """
+    raw = os.getenv("SPOOL_PATH", DEFAULT_SPOOL_PATH).strip() \
+        or DEFAULT_SPOOL_PATH
+    if os.path.isabs(raw):
+        return raw
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), raw)
+
+
+def _parse_calibration_version():
+    """CALIBRATION_VERSION, at most 64 chars (the VARCHAR(64) column).
+
+    Longer values used to reach the database and be rejected/truncated
+    per insert; fail at startup naming the variable instead.
+    """
+    value = os.getenv("CALIBRATION_VERSION", "").strip() or None
+    if value is not None and len(value) > 64:
+        raise ValueError(
+            f"Environment variable CALIBRATION_VERSION is "
+            f"{len(value)} characters; the calibration_version column "
+            "holds at most 64"
+        )
+    return value
 
 
 def _parse_config():
@@ -840,13 +894,12 @@ def _parse_config():
         db_ssl_cert=os.getenv("DB_SSL_CERT", "").strip() or None,
         db_ssl_key=os.getenv("DB_SSL_KEY", "").strip() or None,
         spool_enabled=_get_bool_env("SPOOL_ENABLED", True),
-        spool_path=(
-            os.getenv("SPOOL_PATH", DEFAULT_SPOOL_PATH).strip()
-            or DEFAULT_SPOOL_PATH
+        spool_path=_parse_spool_path(),
+        spool_dead_letter_max=_get_int_env(
+            "SPOOL_DEAD_LETTER_MAX", DEFAULT_SPOOL_DEAD_LETTER_MAX,
+            1, 100000,
         ),
-        calibration_version=(
-            os.getenv("CALIBRATION_VERSION", "").strip() or None
-        ),
+        calibration_version=_parse_calibration_version(),
         altitude_metres=(
             _get_float_env("ALTITUDE_METRES", 0.0, -500, 9000)
             if os.getenv("ALTITUDE_METRES", "").strip()
@@ -1145,6 +1198,82 @@ def sd_notify(message):
         return False
 
 
+class _DaemonExecutor:
+    """Minimal thread pool with daemon worker threads.
+
+    ThreadPoolExecutor workers are non-daemon and are joined by an
+    atexit hook, so one wedged sensor/DB call in a worker blocked
+    process exit forever (systemd then SIGKILLed after
+    TimeoutStopSec, skipping the rest of shutdown). Daemon workers let
+    the process exit once the main thread has finished its bounded
+    shutdown flush; anything still wedged is abandoned, and the spool
+    + idempotent inserts make that safe. Only the subset of the
+    ThreadPoolExecutor API this module uses is implemented:
+    submit()/shutdown(wait, cancel_futures), compatible with
+    loop.run_in_executor().
+    """
+
+    def __init__(self, max_workers, thread_name_prefix="daemon-pool"):
+        self._max_workers = max(1, int(max_workers))
+        self._prefix = thread_name_prefix
+        self._queue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._threads = []
+        self._shutdown = False
+
+    def submit(self, func, *args, **kwargs):
+        future = Future()
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("executor is shut down")
+            self._queue.put((future, func, args, kwargs))
+            if len(self._threads) < self._max_workers:
+                thread = threading.Thread(
+                    target=self._worker,
+                    name=f"{self._prefix}-{len(self._threads)}",
+                    daemon=True,
+                )
+                thread.start()
+                self._threads.append(thread)
+        return future
+
+    def _worker(self):
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            future, func, args, kwargs = item
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = func(*args, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 - Future contract
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
+    def shutdown(self, wait=True, cancel_futures=False):
+        with self._lock:
+            if self._shutdown:
+                threads = list(self._threads)
+            else:
+                self._shutdown = True
+                threads = list(self._threads)
+                if cancel_futures:
+                    while True:
+                        try:
+                            item = self._queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if item is not None:
+                            item[0].cancel()
+                for _ in threads:
+                    self._queue.put(None)
+        if wait:
+            for thread in threads:
+                thread.join()
+
+
 class EnviroSensorLogger:
     """Enviro+ sensor logger.
 
@@ -1198,10 +1327,33 @@ class EnviroSensorLogger:
         self._db_healthy = None  # None = not yet known
         self._spool = None
         self._spool_loaded = False
+        self._spool_lock = threading.Lock()
+        self._spool_closed = False
+        self._spool_next_retry_monotonic = 0.0
+        # UUIDs currently in batch_data, maintained incrementally so
+        # the per-reading duplicate check is O(1), not a set rebuild
+        # over the whole queue. _batch_identity detects external
+        # replacement of batch_data (tests) and triggers one rebuild.
+        self._queued_uuids = set()
+        self._batch_identity = id(self.batch_data)
+        # Watchdog/READY state (see _watchdog_eligible).
+        self._ready_sent = False
+        self._last_watchdog_notify = 0.0
+        self._loop_heartbeat_monotonic = time.monotonic()
+        self._last_reading_success_monotonic = None
+        self._hung_sensor_groups = set()
+        self._watchdog_activities = []  # [(label, deadline_monotonic)]
+        self._watchdog_lock = threading.Lock()
+        self._watchdog_thread = None
+        self._watchdog_stop = threading.Event()
+        self._shutdown_deadline_monotonic = None
+        self._pms_skipped = False
+        self._savepoint_counter = 0
         self._insert_lock = threading.Lock()
         self._db_operation_lock = threading.RLock()
         self._sensor_executor = None
         self._sensor_inflight = {}
+        self._sensor_inflight_since = {}
 
         self._stop_event = threading.Event()
         self.stop_event = self._stop_event  # public alias
@@ -1244,8 +1396,14 @@ class EnviroSensorLogger:
         healthy = self._sensor_healthy and self._db_healthy is not False
         metrics["HEALTH_CHECK"].set(1 if healthy else 0)
 
-    def _mark_sensor_success(self):
-        self._sensor_healthy = True
+    def _mark_sensor_success(self, partial=False):
+        """Record a usable reading. ``partial`` (some expected sensor
+        failed/timed out this cycle) still counts as a reading success
+        for last-success purposes, but sensor/overall health go to 0
+        so partial sensor death is visible instead of masked by the
+        surviving sensors."""
+        self._sensor_healthy = not partial
+        self._last_reading_success_monotonic = time.monotonic()
         self.last_sensor_success_at = datetime.now(timezone.utc)
         self.last_success_at = self.last_sensor_success_at
         metrics = init_metrics()
@@ -1285,43 +1443,89 @@ class EnviroSensorLogger:
 
     # -- persistent spool -------------------------------------------------
     def _get_spool(self):
+        """Open spool, retrying transient failures; None if unavailable.
+
+        A failed open used to disable the spool for the whole run; now
+        it retries at most once a minute. Once close() has closed the
+        spool, this never resurrects it (a late async/log call after
+        shutdown must not recreate the file); run() resets the flag.
+        """
         if not self.config.spool_enabled:
             return None
-        if self._spool is None:
+        with self._spool_lock:
+            if self._spool_closed:
+                return None
+            if self._spool is not None:
+                return self._spool
+            if time.monotonic() < self._spool_next_retry_monotonic:
+                return None
             try:
-                self._spool = ReadingSpool(self.config.spool_path)
+                self._spool = ReadingSpool(
+                    self.config.spool_path,
+                    max_dead_letter=self.config.spool_dead_letter_max,
+                )
             except (OSError, sqlite3.Error) as exc:
                 logger.error(
                     "Cannot open reading spool %s (%s); continuing with "
-                    "the in-memory queue only",
+                    "the in-memory queue only, retrying in 60s",
                     self.config.spool_path, exc,
                 )
-                self._spool = False
+                self._spool_next_retry_monotonic = \
+                    time.monotonic() + 60.0
                 return None
-        return self._spool or None
+            return self._spool
 
     def _load_spool(self):
-        """Replay spooled readings into the queue once (power-loss path)."""
-        if self._spool_loaded:
+        """Replay spooled readings into the queue (power-loss path).
+
+        Only marked loaded after a successful read: a transient spool
+        error is retried on the next cycle instead of silently
+        skipping replay for the whole run. Overflow beyond the queue
+        cap is pruned in the spool itself (oldest first, one commit)
+        rather than loaded into memory and dropped row by row.
+        """
+        if self._spool_loaded or self._spool_closed:
             return
-        self._spool_loaded = True
         spool = self._get_spool()
         if spool is None:
             return
         try:
+            cap = self.max_queued_readings or 0
+            if cap > 0:
+                with self._batch_lock:
+                    queued = len(self.batch_data)
+                dropped = spool.prune_pending_keep_newest(
+                    max(cap - queued, 0)
+                )
+                if dropped:
+                    self.dropped_readings_count += dropped
+                    init_metrics()["SENSOR_READINGS_DROPPED"].inc(dropped)
+                    logger.warning(
+                        "Reading spool held more than the queue cap "
+                        "(%d); dropped %d oldest spooled reading(s)",
+                        cap, dropped,
+                    )
             pending = spool.pending()
         except sqlite3.Error as exc:
-            logger.error("Cannot read reading spool: %s", exc)
+            logger.error(
+                "Cannot read reading spool (%s); will retry next cycle",
+                exc,
+            )
             return
+        self._spool_loaded = True
         if not pending:
             return
         with self._batch_lock:
             self._ensure_deque_locked()
-            known = {r.get("reading_uuid") for r in self.batch_data}
-            replayed = [r for r in pending
-                        if r.get("reading_uuid") not in known]
+            replayed = [
+                r for r in pending
+                if r.get("reading_uuid") not in self._queued_uuids
+            ]
             # Oldest first, ahead of anything queued this run.
             self.batch_data.extendleft(reversed(replayed))
+            self._queued_uuids.update(
+                r.get("reading_uuid") for r in replayed
+            )
             if replayed and self._batch_enqueued_monotonic is None:
                 self._batch_enqueued_monotonic = time.monotonic()
             self._trim_queue_locked()
@@ -1334,34 +1538,50 @@ class EnviroSensorLogger:
     def _ensure_deque_locked(self):
         if not isinstance(self.batch_data, deque):
             self.batch_data = deque(self.batch_data)
+        if id(self.batch_data) != self._batch_identity:
+            # batch_data was replaced externally (tests/legacy callers):
+            # rebuild the UUID index once for the new container.
+            self._batch_identity = id(self.batch_data)
+            self._queued_uuids = {
+                r.get("reading_uuid") for r in self.batch_data
+            }
 
     def _trim_queue_locked(self):
         cap = self.max_queued_readings or 0
+        dropped_uuids = []
         while cap > 0 and len(self.batch_data) > cap:
             dropped = self.batch_data.popleft()
+            self._queued_uuids.discard(dropped.get("reading_uuid"))
+            if dropped.get("reading_uuid"):
+                dropped_uuids.append(dropped["reading_uuid"])
             self.dropped_readings_count += 1
             init_metrics()["SENSOR_READINGS_DROPPED"].inc()
-            spool = self._get_spool()
-            if spool is not None and dropped.get("reading_uuid"):
-                spool.remove([dropped["reading_uuid"]])
             logger.warning(
                 "Reading queue full (max %d); dropped oldest reading "
                 "from %s (%d dropped in total)",
                 cap, dropped.get("timestamp"),
                 self.dropped_readings_count,
             )
+        if dropped_uuids:
+            spool = self._get_spool()
+            if spool is not None:
+                try:
+                    # One commit for the whole trim, not one per row.
+                    spool.remove(dropped_uuids)
+                except sqlite3.Error as exc:
+                    logger.error(
+                        "Cannot remove dropped readings from spool: %s",
+                        exc,
+                    )
 
     def _update_queue_metrics(self):
         metrics = init_metrics()
         metrics["QUEUE_DEPTH"].set(len(self.batch_data))
         spool = self._get_spool()
-        if spool is not None:
-            try:
-                metrics["SPOOL_PENDING"].set(
-                    spool.counts().get("pending", 0)
-                )
-            except sqlite3.Error:
-                pass
+        # O(1) maintained count; no GROUP BY scan per reading.
+        metrics["SPOOL_PENDING"].set(
+            spool.pending_count() if spool is not None else 0
+        )
 
     # -- shutdown -------------------------------------------------------
     def _handle_signal(self, signum=None, frame=None):
@@ -1402,10 +1622,13 @@ class EnviroSensorLogger:
 
         Chunked because a signal handler that does not raise does not
         reliably interrupt a long lock/Event wait (PEP 475 retries).
+        Each chunk refreshes the loop heartbeat and offers a watchdog
+        ping, so a long READING_INTERVAL wait never looks wedged.
         Returns True if the stop event is set.
         """
         deadline = time.monotonic() + max(seconds, 0.0)
         while True:
+            self._touch_loop_heartbeat()
             self._notify_watchdog()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1413,11 +1636,154 @@ class EnviroSensorLogger:
             if self._stop_event.wait(min(remaining, 0.5)):
                 return True
 
-    def _notify_watchdog(self):
+    # -- watchdog / READY -------------------------------------------------
+    # systemd (WatchdogSec=180) restarts the logger if WATCHDOG=1 pings
+    # stop. Pings must therefore prove progress, not merely that some
+    # thread is alive:
+    #   * READY=1 is sent only after sensor init + the first usable
+    #     reading (see _maybe_send_ready); no pings before that, the
+    #     start timeout governs startup.
+    #   * A sensor group whose read is hung (future abandoned after its
+    #     timeout, still in flight) blocks pings until it returns, so
+    #     a wedged I2C/serial bus is restarted instead of pinging
+    #     forever on the surviving sensors. A sensor that fails
+    #     cleanly (exception/NULLs) does not block pings -- restarting
+    #     cannot fix a dead sensor and would lose the surviving data
+    #     to the start limit -- but it does set health to 0.
+    #   * Otherwise pings require a usable reading within a window
+    #     scaled by READING_INTERVAL (a long interval wait is healthy)
+    #     plus either a fresh main-loop heartbeat (sync/async waits
+    #     refresh it) or an unexpired bounded activity (maintenance,
+    #     migration, DB work: refreshed between statements, each of
+    #     which is itself bounded by the statement timeout). A wedged
+    #     loop or an operation overrunning its bound stops pings.
+    # A daemon pinger thread evaluates this every 10s so pings continue
+    # while the main thread is inside a long maintenance/migration
+    # statement, and stop when the criteria above fail.
+    def _touch_loop_heartbeat(self):
+        self._loop_heartbeat_monotonic = time.monotonic()
+
+    @contextmanager
+    def _watchdog_activity(self, label, budget_seconds):
+        """Mark a bounded long operation as watchdog progress."""
+        token = [label, time.monotonic() + max(budget_seconds, 0.0)]
+        with self._watchdog_lock:
+            self._watchdog_activities.append(token)
+        try:
+            yield token
+        finally:
+            with self._watchdog_lock:
+                if token in self._watchdog_activities:
+                    self._watchdog_activities.remove(token)
+
+    def _refresh_watchdog_activity(self, budget_seconds):
+        """Extend every active operation's deadline (progress made)."""
+        deadline = time.monotonic() + max(budget_seconds, 0.0)
+        with self._watchdog_lock:
+            for token in self._watchdog_activities:
+                token[1] = max(token[1], deadline)
+
+    def _db_activity_budget(self, deadline=None):
+        if deadline is not None:
+            return max(deadline - time.monotonic(), 0.0) + 30.0
+        return (
+            float(self.config.db_statement_timeout_seconds)
+            + float(self.config.db_connection_timeout_seconds) + 60.0
+        )
+
+    def _schema_activity_budget(self, deadline=None):
+        # DDL (ALTER ... ADD UNIQUE INDEX on a large table) is not
+        # reliably bounded by max_statement_time and can legitimately
+        # run for minutes; give migration a long watchdog budget,
+        # refreshed between statements, instead of false-killing it.
+        # Shutdown-deadline migration stays capped by the deadline.
+        if deadline is not None:
+            return self._db_activity_budget(deadline)
+        return max(self._db_activity_budget(), 900.0)
+
+    def _watchdog_eligible(self, now=None):
+        now = time.monotonic() if now is None else now
+        if not self._ready_sent or self._stop_event.is_set():
+            return False
+        # Hung sensor groups block pings until their thread returns.
+        for name in list(self._hung_sensor_groups):
+            future = self._sensor_inflight.get(name)
+            if future is None or future.done():
+                self._hung_sensor_groups.discard(name)
+            else:
+                return False
+        last_success = self._last_reading_success_monotonic
+        if last_success is None:
+            return False
+        with self._watchdog_lock:
+            active_labels = {
+                label for label, deadline in self._watchdog_activities
+                if deadline > now
+            }
+        if active_labels - {"sensor-read"}:
+            # Bounded maintenance/migration/DB work in progress; the
+            # reading-recency window does not apply while it runs.
+            return True
+        window = (
+            float(self.reading_interval)
+            + float(self.config.sensor_read_timeout_seconds)
+            + float(self.config.pms_timeout_seconds)
+            + 120.0
+        )
+        if now - last_success > window:
+            # A sensor-read activity does not waive recency: if every
+            # sensor keeps failing, pings must stop even though read
+            # cycles keep starting.
+            return False
+        return (
+            now - self._loop_heartbeat_monotonic
+            <= WATCHDOG_HEARTBEAT_STALE_SECONDS
+            or "sensor-read" in active_labels
+        )
+
+    def _notify_watchdog(self, force=False):
         now = time.monotonic()
-        if now - getattr(self, "_last_watchdog_notify", 0.0) >= 30.0:
-            self._last_watchdog_notify = now
-            sd_notify("WATCHDOG=1")
+        if not force and now - self._last_watchdog_notify \
+                < WATCHDOG_PING_INTERVAL_SECONDS:
+            return False
+        if not self._watchdog_eligible(now):
+            return False
+        self._last_watchdog_notify = now
+        return sd_notify("WATCHDOG=1")
+
+    def _maybe_send_ready(self, sensor_data):
+        """READY=1 after sensor init and the first usable reading."""
+        if self._ready_sent or not sensor_data:
+            return False
+        self._ready_sent = True
+        self._touch_loop_heartbeat()
+        self._last_watchdog_notify = time.monotonic()
+        logger.info("First reading taken; signalling READY to systemd")
+        return sd_notify("READY=1\nWATCHDOG=1")
+
+    def _start_watchdog_pinger(self):
+        if not os.getenv("NOTIFY_SOCKET"):
+            return  # not under systemd; nothing to ping
+        if self._watchdog_thread is not None \
+                and self._watchdog_thread.is_alive():
+            return
+        self._watchdog_stop.clear()
+        self._watchdog_thread = threading.Thread(
+            target=self._watchdog_pinger,
+            name="watchdog-pinger",
+            daemon=True,
+        )
+        self._watchdog_thread.start()
+
+    def _watchdog_pinger(self):
+        while not self._watchdog_stop.wait(10.0):
+            self._notify_watchdog()
+
+    def _stop_watchdog_pinger(self):
+        self._watchdog_stop.set()
+        thread, self._watchdog_thread = self._watchdog_thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
 
     def close(self):
         """Flush once (bounded) and close the pool. Idempotent."""
@@ -1432,12 +1798,15 @@ class EnviroSensorLogger:
                 if not self._flush_for_shutdown():
                     logger.error(
                         "Shutdown flush did not complete within %.0fs; "
-                        "%d reading(s) not stored",
+                        "%d reading(s) not stored (spool retains them)",
                         self.config.shutdown_flush_timeout_seconds,
                         len(self.batch_data),
                     )
         finally:
+            self._stop_watchdog_pinger()
             self.close_database_connections()
+            # Daemon workers: shutdown never joins a wedged thread, and
+            # process exit is not blocked by one either.
             if self._executor is not None:
                 self._executor.shutdown(wait=False, cancel_futures=True)
                 self._executor = None
@@ -1446,26 +1815,43 @@ class EnviroSensorLogger:
                     wait=False, cancel_futures=True
                 )
                 self._sensor_executor = None
-            if self._spool:
-                self._spool.close()
-                self._spool = None
-                self._spool_loaded = False
+            with self._spool_lock:
+                self._spool_closed = True
+                spool, self._spool = self._spool, None
+            if spool is not None:
+                spool.close()
+            self._spool_loaded = False
             self._mark_unhealthy()
             logger.info("Database connection closed")
 
     def _flush_for_shutdown(self):
-        """Retry the final flush within the shutdown time budget only."""
-        deadline = time.monotonic() + \
-            self.config.shutdown_flush_timeout_seconds
+        """Retry the final flush within one shared shutdown deadline.
+
+        The deadline is set on first use and reused by later callers
+        (async shutdown then run()'s close()), so the total flush time
+        stays inside SHUTDOWN_FLUSH_TIMEOUT_SECONDS instead of each
+        caller granting itself a fresh budget past systemd's stop
+        timeout. The deadline is enforced inside the DB work itself
+        (setup retries, statement timeout cap, insert splitting).
+        """
+        now = time.monotonic()
+        if self._shutdown_deadline_monotonic is None:
+            self._shutdown_deadline_monotonic = (
+                now + self.config.shutdown_flush_timeout_seconds
+            )
+        deadline = self._shutdown_deadline_monotonic
         attempt = 0
         while self.batch_data:
+            if time.monotonic() >= deadline:
+                return False
             if self._insert_batch(force=True, deadline=deadline):
                 return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
             delay = min(
-                _backoff_delay(self.config.db_retry_delay, attempt), remaining
+                _backoff_delay(self.config.db_retry_delay, attempt),
+                remaining,
             )
             attempt += 1
             # Plain sleep: the stop event is already set by definition.
@@ -1670,8 +2056,10 @@ class EnviroSensorLogger:
 
     def _sensor_pool(self):
         if self._sensor_executor is None:
-            self._sensor_executor = ThreadPoolExecutor(
-                max_workers=5, thread_name_prefix="sensor-read",
+            # Three groups (I2C, PMS5003, CPU); daemon threads so a
+            # wedged read cannot block process exit.
+            self._sensor_executor = _DaemonExecutor(
+                max_workers=3, thread_name_prefix="sensor-read",
             )
         return self._sensor_executor
 
@@ -1679,10 +2067,10 @@ class EnviroSensorLogger:
         """Submit a sensor read; None if a previous read is still hung.
 
         A wedged I2C/serial read cannot be killed in Python, so it is
-        abandoned in its thread and that sensor is skipped until the
-        thread returns -- reads never pile up behind a hung bus, and the
-        systemd watchdog is the backstop that restarts a truly wedged
-        process.
+        abandoned in its daemon thread and that group is skipped until
+        the thread returns -- reads never pile up behind a hung bus.
+        The group is recorded as hung, which blocks watchdog pings so
+        systemd restarts a truly wedged process.
         """
         inflight = self._sensor_inflight.get(name)
         if inflight is not None and not inflight.done():
@@ -1690,24 +2078,82 @@ class EnviroSensorLogger:
                 "%s read still in flight from a previous cycle; "
                 "skipping this cycle", name,
             )
+            self._hung_sensor_groups.add(name)
             return None
         future = self._sensor_pool().submit(func)
         self._sensor_inflight[name] = future
+        self._sensor_inflight_since[name] = time.monotonic()
+        self._hung_sensor_groups.discard(name)
         return future
+
+    # Expected fields per sensor, for partial-death health/outcomes.
+    _SENSOR_FIELDS = {
+        "bme280": ("temperature", "pressure", "humidity"),
+        "light": ("light",),
+        "gas": ("oxidised", "reduced", "nh3"),
+        "pms5003": ("pm1", "pm25", "pm10"),
+    }
+
+    def _sensor_outcome(self, name, values):
+        """True if every expected field is a valid measurement."""
+        return all(
+            self._is_valid_measurement(field_name, values.get(field_name))
+            for field_name in self._SENSOR_FIELDS[name]
+        )
+
+    def _read_i2c_group(self):
+        """BME280 + light + gas, serialised on the shared I2C bus.
+
+        These three share one bus (and the Enviro+ gas/light share a
+        chip); reading them concurrently from separate threads raced
+        bus transactions against each other. They now run sequentially
+        in one thread, each still failure-isolated. The PMS5003
+        (serial) and CPU temperature (sysfs) have no bus in common
+        with them and still run in parallel.
+        """
+        values = {}
+        outcomes = {}
+        for name, reader in (
+            ("bme280", self._read_bme280),
+            ("light", self._read_light),
+            ("gas", self._read_gas),
+        ):
+            result = reader()
+            values.update(result)
+            outcomes[name] = self._sensor_outcome(name, result)
+        values["_outcomes"] = outcomes
+        return values
+
+    def _read_pms_group(self):
+        values = self._read_pms()
+        # Skipped-by-interval is intentional, not a failure.
+        values["_outcomes"] = {
+            "pms5003": None if self._pms_skipped
+            else self._sensor_outcome("pms5003", values)
+        }
+        return values
 
     def read_sensors(self):
         """Read all sensors once. Returns a reading dict or None.
 
-        Sensor groups are read concurrently (the PMS5003 serial read no
-        longer blocks the I2C sensors), each bounded by
-        SENSOR_READ_TIMEOUT_SECONDS (PMS5003 by PMS_TIMEOUT_SECONDS): a
-        hung sensor yields NULLs for its fields instead of hanging the
-        logger. The dict carries a timezone-aware UTC 'timestamp', a
-        stable 'reading_uuid' for idempotent inserts, and provenance
-        (temperature_raw, humidity_raw, compensation_factor,
-        calibration_version) so history can be reprocessed after the
-        compensation factor is calibrated.
+        The I2C group (BME280/light/gas, serialised), PMS5003 and CPU
+        temperature run concurrently, each bounded by its timeout
+        measured from submission: a hung group yields NULLs for its
+        fields instead of hanging the logger, and is recorded as hung
+        for the watchdog. The dict carries a timezone-aware UTC
+        'timestamp', a stable 'reading_uuid' for idempotent inserts,
+        and provenance (temperature_raw, humidity_raw,
+        compensation_factor, calibration_version) so history can be
+        reprocessed after the compensation factor is calibrated.
         """
+        budget = (
+            float(self.config.sensor_read_timeout_seconds)
+            + float(self.config.pms_timeout_seconds) + 60.0
+        )
+        with self._watchdog_activity("sensor-read", budget):
+            return self._read_sensors_once()
+
+    def _read_sensors_once(self):
         metrics = init_metrics()
         metrics["SENSOR_READINGS_TOTAL"].inc()
         timestamp = datetime.now(timezone.utc)
@@ -1720,13 +2166,9 @@ class EnviroSensorLogger:
             raise
 
         groups = (
-            ("bme280", self._read_bme280,
+            ("i2c", self._read_i2c_group,
              self.config.sensor_read_timeout_seconds),
-            ("light", self._read_light,
-             self.config.sensor_read_timeout_seconds),
-            ("gas", self._read_gas,
-             self.config.sensor_read_timeout_seconds),
-            ("pms5003", self._read_pms,
+            ("pms5003", self._read_pms_group,
              max(self.config.pms_timeout_seconds,
                  self.config.sensor_read_timeout_seconds)),
             ("cpu_temp", lambda: {"cpu_temp": self._read_cpu_temp()},
@@ -1737,26 +2179,65 @@ class EnviroSensorLogger:
             for name, func, timeout in groups
         }
         raw = {field_name: None for field_name in MEASUREMENT_FIELDS}
+        outcomes = {}
         for name, (future, timeout) in futures.items():
             if future is None:
+                # Previous read still hung; group fields stay NULL and
+                # the watchdog stays blocked (see _submit_sensor_read).
+                if name == "i2c":
+                    outcomes.update(
+                        {sensor: False
+                         for sensor in ("bme280", "light", "gas")}
+                    )
+                elif name in self._SENSOR_FIELDS:
+                    outcomes[name] = False
                 continue
+            # Timeout from submission, not from when we get here:
+            # parallel groups share one wall-clock budget.
+            submitted = self._sensor_inflight_since.get(
+                name, time.monotonic()
+            )
+            remaining = timeout - (time.monotonic() - submitted)
             try:
-                values = future.result(timeout=timeout)
+                values = future.result(timeout=max(remaining, 0.0))
             except TimeoutError:
                 metrics["SENSOR_TIMEOUTS"].inc()
+                self._hung_sensor_groups.add(name)
                 logger.warning(
                     "%s read timed out after %.1fs; recording NULLs",
                     name, timeout,
                 )
+                if name == "i2c":
+                    outcomes.update(
+                        {sensor: False
+                         for sensor in ("bme280", "light", "gas")}
+                    )
+                elif name in self._SENSOR_FIELDS:
+                    outcomes[name] = False
                 continue
             except Exception as exc:  # _read_* normally isolate errors
                 logger.warning("%s read error: %s", name, exc)
+                if name == "i2c":
+                    outcomes.update(
+                        {sensor: False
+                         for sensor in ("bme280", "light", "gas")}
+                    )
+                elif name in self._SENSOR_FIELDS:
+                    outcomes[name] = False
                 continue
+            self._hung_sensor_groups.discard(name)
+            group_outcomes = values.pop("_outcomes", {})
+            outcomes.update(group_outcomes)
             raw.update(values)
-            if any(value is not None for value in values.values()):
-                metrics["SENSOR_LAST_SUCCESS"].labels(sensor=name).set(
-                    timestamp.timestamp()
-                )
+            for sensor, ok in group_outcomes.items():
+                if ok:
+                    metrics["SENSOR_LAST_SUCCESS"].labels(
+                        sensor=sensor
+                    ).set(timestamp.timestamp())
+            if name == "cpu_temp" and values.get("cpu_temp") is not None:
+                metrics["SENSOR_LAST_SUCCESS"].labels(
+                    sensor="cpu_temp"
+                ).set(timestamp.timestamp())
 
         humidity_raw = raw.get("humidity")
         raw_temperature = self._apply_temperature_compensation(raw)
@@ -1824,7 +2305,19 @@ class EnviroSensorLogger:
         for name, value in derived.items():
             gauges[name].set(value if value is not None else float("nan"))
         metrics["SENSOR_READINGS_SUCCESS"].inc()
-        self._mark_sensor_success()
+        # Partial sensor death: reading kept, health 0 (see
+        # _mark_sensor_success). PMS skipped by interval (None) and
+        # CPU temperature do not count against sensor health.
+        partial = any(ok is False for ok in outcomes.values())
+        if partial:
+            failed = sorted(
+                sensor for sensor, ok in outcomes.items() if ok is False
+            )
+            logger.warning(
+                "Partial sensor failure (%s); health set unhealthy",
+                ", ".join(failed),
+            )
+        self._mark_sensor_success(partial=partial)
         return cleaned
 
     def _smoothed_cpu_temperature(self, cpu_temperature):
@@ -1949,6 +2442,7 @@ class EnviroSensorLogger:
         caller's thread timeout in read_sensors().
         """
         empty = {"pm1": None, "pm25": None, "pm10": None}
+        self._pms_skipped = False
         interval = self.pms_reading_interval_seconds or 0
         now = time.monotonic()
         if (
@@ -1956,6 +2450,7 @@ class EnviroSensorLogger:
             and self._last_pms_attempt_monotonic is not None
             and now - self._last_pms_attempt_monotonic < interval
         ):
+            self._pms_skipped = True
             return empty
         self._last_pms_attempt_monotonic = now
         try:
@@ -1980,33 +2475,77 @@ class EnviroSensorLogger:
             return None
 
     # -- database -------------------------------------------------------
+    @staticmethod
+    def _check_deadline(deadline, what):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise DatabaseConnectionError(
+                f"{what} aborted: shutdown deadline exceeded"
+            )
+
     def setup_database(self, deadline=None, interruptible=None):
         """Create the connection pool (closing any old pool first) and
         ensure the schema exists.
 
-        One explicit strategy for sync and async alike: a small pool
-        (CONNECTION_POOL_SIZE, default 2, max 5), connections borrowed
-        per operation and always returned. No idle connection is held.
         Retries up to DB_RETRY_ATTEMPTS total attempts with exponential
-        backoff + jitter based on DB_RETRY_DELAY, bounded by `deadline`
-        (monotonic) when given. Raises DatabaseConnectionError after
-        the final attempt.
+        backoff + jitter based on DB_RETRY_DELAY. `deadline`
+        (monotonic, shutdown flush) is enforced inside the work, not
+        just between attempts: it is checked before every attempt,
+        caps the pool connection/read/write timeouts and the session
+        statement timeout, and caps the backoff sleep. Without a
+        caller deadline an internal 60s budget bounds the retry loop
+        (watchdog activity is refreshed between migration statements,
+        with a long budget for DDL). Raises DatabaseConnectionError
+        after the final attempt.
         """
         attempts = self.config.db_retry_attempts
+        explicit_deadline = deadline
         if interruptible is None:
             # A caller-supplied deadline means shutdown flush, where the
             # stop event is already set and must not abort the attempt.
             interruptible = deadline is None
         if deadline is None:
-            # Overall budget so a dead database cannot block the main
-            # loop for minutes (attempts x connection timeout + backoff).
             deadline = time.monotonic() + 60.0
+        with self._watchdog_activity(
+            "database-setup", self._db_activity_budget(explicit_deadline)
+        ):
+            return self._setup_database_attempts(
+                attempts, deadline, explicit_deadline, interruptible
+            )
+
+    def _setup_database_attempts(
+            self, attempts, deadline, explicit_deadline, interruptible):
         last_error = None
         for attempt in range(attempts):
+            if time.monotonic() >= deadline:
+                last_error = DatabaseConnectionError(
+                    "database setup deadline exceeded"
+                )
+                break
             try:
                 self.close_database_connections()
-                self.db_pool = pooling.MySQLConnectionPool(**self.db_config)
-                self.create_table_if_not_exists()
+                db_config = self.db_config
+                if explicit_deadline is not None:
+                    # Cap connector timeouts at the remaining shutdown
+                    # budget so one attempt cannot overrun it. This
+                    # pool is closed at the end of shutdown.
+                    remaining = max(
+                        explicit_deadline - time.monotonic(), 0.0
+                    )
+                    cap = max(1, int(remaining))
+                    db_config = dict(db_config)
+                    db_config["connection_timeout"] = min(
+                        db_config["connection_timeout"], cap
+                    )
+                    db_config["read_timeout"] = min(
+                        db_config["read_timeout"], cap
+                    )
+                    db_config["write_timeout"] = min(
+                        db_config["write_timeout"], cap
+                    )
+                self.db_pool = pooling.MySQLConnectionPool(**db_config)
+                self.create_table_if_not_exists(
+                    deadline=explicit_deadline
+                )
                 logger.info("Connected to MySQL database")
                 return
             except (Error, DatabaseConnectionError) as exc:
@@ -2019,11 +2558,13 @@ class EnviroSensorLogger:
                 )
                 if attempt + 1 >= attempts:
                     break
-                delay = _backoff_delay(self.config.db_retry_delay, attempt)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                delay = min(delay, remaining)
+                delay = min(
+                    _backoff_delay(self.config.db_retry_delay, attempt),
+                    remaining,
+                )
                 logger.info("Retrying database connection in %.1f seconds",
                             delay)
                 if interruptible:
@@ -2031,6 +2572,9 @@ class EnviroSensorLogger:
                         break
                 else:
                     time.sleep(delay)
+                self._refresh_watchdog_activity(
+                    self._db_activity_budget(explicit_deadline)
+                )
         self._mark_unhealthy()
         raise DatabaseConnectionError(
             f"Failed to connect to database after {attempts} attempt(s): "
@@ -2040,13 +2584,16 @@ class EnviroSensorLogger:
     def get_db_connection(self, deadline=None):
         """Borrow a connection from the pool. Never recursive.
 
-        Creates the pool if needed. If borrowing fails, the pool is
-        invalidated (closed) and DatabaseConnectionError is raised so
-        the caller can apply its backoff policy instead of recursing.
-        Callers must close() the connection to return it to the pool.
+        Creates the pool if needed (bounded by `deadline` when given).
+        If borrowing fails, the pool is invalidated (closed) and
+        DatabaseConnectionError is raised so the caller can apply its
+        backoff policy instead of recursing. Callers must close() the
+        connection to return it to the pool.
         """
+        self._check_deadline(deadline, "database connection")
         if self.db_pool is None:
             self.setup_database(deadline=deadline)
+        self._check_deadline(deadline, "database connection")
         try:
             return self.db_pool.get_connection()
         except Error as exc:
@@ -2056,19 +2603,55 @@ class EnviroSensorLogger:
                 f"Could not borrow a pooled connection: {exc}"
             ) from exc
 
-    def _set_statement_timeout(self, cursor):
+    def _set_statement_timeout(self, cursor, deadline=None):
         """Bound server-side statement time where supported (MariaDB).
 
+        Capped at the remaining shutdown budget when `deadline` is
+        given, so a statement cannot outlive the flush deadline.
         MySQL has no max_statement_time; the connector read/write
-        timeouts in db_config bound those servers instead.
+        timeouts (also capped for shutdown pools) bound those servers.
         """
+        timeout = float(self.config.db_statement_timeout_seconds)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DatabaseConnectionError(
+                    "statement aborted: shutdown deadline exceeded"
+                )
+            timeout = min(timeout, remaining)
         try:
             cursor.execute(
-                "SET SESSION max_statement_time = %s",
-                (float(self.config.db_statement_timeout_seconds),),
+                "SET SESSION max_statement_time = %s", (timeout,),
             )
         except Error:
             pass
+        return timeout
+
+    @staticmethod
+    def _cap_connection_timeouts(conn, deadline):
+        """Cap connector read/write timeouts at the shutdown budget.
+
+        The pool's timeouts are fixed at creation (statement timeout,
+        default 30s > the 20s shutdown budget); on MySQL, which has no
+        max_statement_time, they are the only bound. The connection
+        properties are settable per borrowed connection; the pool is
+        closed at the end of shutdown, so nothing needs restoring.
+        """
+        if deadline is None:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DatabaseConnectionError(
+                "database work aborted: shutdown deadline exceeded"
+            )
+        cap = max(1, int(remaining))
+        for attribute in ("read_timeout", "write_timeout"):
+            try:
+                current = getattr(conn, attribute)
+                if isinstance(current, (int, float)) and current > cap:
+                    setattr(conn, attribute, cap)
+            except (AttributeError, Error, ValueError):
+                pass
 
     @staticmethod
     def _table_columns(cursor, table):
@@ -2084,32 +2667,39 @@ class EnviroSensorLogger:
             for row in rows if row and row[0]
         }
 
-    def create_table_if_not_exists(self):
+    def create_table_if_not_exists(self, deadline=None):
         """Create/migrate the schema to SCHEMA_VERSION.
 
         CREATE TABLE IF NOT EXISTS never alters an existing table, so
-        existing installs are migrated explicitly: missing v2 columns
-        are added, measurement columns are made NULLable, the
-        reading_uuid unique index is added, and the schema version is
-        recorded. The runtime user deliberately has no CREATE/ALTER
-        privilege: if migration is needed but not permitted, this
-        raises a clear DatabaseConnectionError telling the operator to
-        import connectDB.sql as admin, instead of carrying on and
-        failing every insert forever.
+        existing installs are migrated explicitly: missing columns are
+        added, measurement columns are made NULLable, the
+        reading_uuid unique index is verified (uniqueness and column)
+        or corrected, and the schema version is recorded. The runtime
+        user deliberately has no CREATE/ALTER privilege: if a table is
+        missing or migration is needed but not permitted, this raises
+        a clear DatabaseConnectionError telling the operator to import
+        connectDB.sql as admin, instead of carrying on and failing
+        every insert forever. Watchdog activity is refreshed between
+        statements so a long migration is not false-killed.
         """
         if self._tables_created and self.db_pool is not None:
             return
         conn = None
         cursor = None
         try:
-            conn = self.get_db_connection()
+            conn = self.get_db_connection(deadline=deadline)
+            self._cap_connection_timeouts(conn, deadline)
             cursor = conn.cursor()
-            self._set_statement_timeout(cursor)
+            self._set_statement_timeout(cursor, deadline=deadline)
             for statement in (
                 CREATE_SENSOR_READINGS_TABLE_SQL,
                 CREATE_SENSOR_DAILY_STATS_TABLE_SQL,
                 CREATE_SCHEMA_VERSION_TABLE_SQL,
             ):
+                self._check_deadline(deadline, "schema creation")
+                self._refresh_watchdog_activity(
+                    self._schema_activity_budget(deadline)
+                )
                 try:
                     cursor.execute(statement)
                 except Error as exc:
@@ -2119,7 +2709,8 @@ class EnviroSensorLogger:
                         "No CREATE privilege (%s); verifying the "
                         "existing schema instead", exc,
                     )
-            self._migrate_schema(cursor)
+            self._migrate_schema(cursor, deadline=deadline)
+            self._check_deadline(deadline, "schema creation")
             conn.commit()
             self._tables_created = True
         except DatabaseConnectionError:
@@ -2133,53 +2724,107 @@ class EnviroSensorLogger:
             if conn is not None:
                 conn.close()
 
-    def _migrate_schema(self, cursor):
+    def _migrate_schema(self, cursor, deadline=None):
         readings = self._table_columns(cursor, "sensor_readings")
         daily = self._table_columns(cursor, "sensor_daily_stats")
-        if not readings or not daily:
-            # Mocked cursors in unit tests return no column rows; a real
-            # server with missing tables must fail clearly here.
-            if readings or daily:
-                raise DatabaseConnectionError(
-                    "sensor_readings/sensor_daily_stats missing and the "
-                    "runtime user cannot create them; import "
-                    "connectDB.sql as a database admin"
-                )
-            return
-        needed = []
+        missing_tables = [
+            table for table, columns in (
+                ("sensor_readings", readings),
+                ("sensor_daily_stats", daily),
+            ) if not columns
+        ]
+        if missing_tables:
+            # Both tables missing is the real no-CREATE-privilege case
+            # (fresh database, connectDB.sql never imported): fail
+            # clearly here instead of silently succeeding and then
+            # failing every insert forever.
+            raise DatabaseConnectionError(
+                "Required table(s) "
+                + ", ".join(missing_tables)
+                + " missing and the runtime user cannot create them; "
+                "import connectDB.sql as a database admin"
+            )
+        missing_base = [
+            f"sensor_readings.{column}"
+            for column in ("id", "timestamp") if column not in readings
+        ] + [
+            "sensor_daily_stats.date" if "date" not in daily else None
+        ]
+        missing_base = [item for item in missing_base if item]
+        if missing_base:
+            raise DatabaseConnectionError(
+                "Required column(s) "
+                + ", ".join(missing_base)
+                + " missing; the schema cannot be migrated safely, "
+                "import connectDB.sql as a database admin"
+            )
+
+        # One multi-spec ALTER per table instead of one statement (and
+        # one table rebuild) per column.
+        readings_specs = []
         for column, definition in _READINGS_V2_COLUMNS.items():
             if column not in readings:
-                needed.append(
-                    f"ALTER TABLE sensor_readings ADD COLUMN "
-                    f"{column} {definition}"
+                readings_specs.append(
+                    f"ADD COLUMN {column} {definition}"
                 )
         for column in MEASUREMENT_FIELDS:
-            if readings.get(column) == "NO":
-                needed.append(
-                    f"ALTER TABLE sensor_readings MODIFY {column} "
-                    "FLOAT NULL"
-                )
-        for column, definition in _DAILY_V2_COLUMNS.items():
-            if column not in daily:
-                needed.append(
-                    f"ALTER TABLE sensor_daily_stats ADD COLUMN "
-                    f"{column} {definition}"
-                )
+            if column not in readings:
+                readings_specs.append(f"ADD COLUMN {column} FLOAT NULL")
+            elif readings.get(column) == "NO":
+                readings_specs.append(f"MODIFY {column} FLOAT NULL")
+
+        # Verify the named index really is UNIQUE on reading_uuid
+        # alone; an index that merely exists (non-unique, or on the
+        # wrong column) does not make inserts idempotent.
         cursor.execute(
-            "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE "
+            "SELECT NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX FROM "
+            "information_schema.STATISTICS WHERE "
             "TABLE_SCHEMA = DATABASE() AND TABLE_NAME = "
             "'sensor_readings' AND INDEX_NAME = "
-            "'uq_sensor_readings_reading_uuid'"
+            "'uq_sensor_readings_reading_uuid' ORDER BY SEQ_IN_INDEX"
         )
-        row = cursor.fetchone()
-        has_unique = bool(row and isinstance(row[0], (int, float))
-                          and row[0] > 0)
-        if not has_unique:
-            needed.append(
-                "ALTER TABLE sensor_readings ADD UNIQUE INDEX "
-                "uq_sensor_readings_reading_uuid (reading_uuid)"
+        index_rows = cursor.fetchall() or []
+        index_ok = (
+            len(index_rows) == 1
+            and int(index_rows[0][0]) == 0
+            and str(index_rows[0][1]) == "reading_uuid"
+        )
+        if not index_ok:
+            if index_rows:
+                readings_specs.append(
+                    "DROP INDEX uq_sensor_readings_reading_uuid"
+                )
+            readings_specs.append(
+                "ADD UNIQUE INDEX uq_sensor_readings_reading_uuid "
+                "(reading_uuid)"
             )
-        for statement in needed:
+
+        daily_specs = []
+        if "reading_count" not in daily:
+            daily_specs.append(
+                "ADD COLUMN reading_count "
+                "INT UNSIGNED NOT NULL DEFAULT 0"
+            )
+        for column, definition in _DAILY_V2_COLUMNS.items():
+            if column not in daily:
+                daily_specs.append(f"ADD COLUMN {column} {definition}")
+
+        statements = []
+        if readings_specs:
+            statements.append(
+                "ALTER TABLE sensor_readings "
+                + ", ".join(readings_specs)
+            )
+        if daily_specs:
+            statements.append(
+                "ALTER TABLE sensor_daily_stats "
+                + ", ".join(daily_specs)
+            )
+        for statement in statements:
+            self._check_deadline(deadline, "schema migration")
+            self._refresh_watchdog_activity(
+                self._schema_activity_budget(deadline)
+            )
             try:
                 cursor.execute(statement)
             except Error as exc:
@@ -2190,11 +2835,18 @@ class EnviroSensorLogger:
                         "connectDB.sql as a database admin (%s)"
                         % (SCHEMA_VERSION, exc)
                     ) from exc
+                if getattr(exc, "errno", None) == 1062:
+                    raise DatabaseConnectionError(
+                        "Cannot add the reading_uuid unique index: "
+                        "duplicate reading_uuid values already exist; "
+                        "deduplicate sensor_readings, then import "
+                        "connectDB.sql as a database admin (%s)" % exc
+                    ) from exc
                 raise
-        if needed:
+        if statements:
             logger.info(
                 "Migrated schema to v%d (%d statement(s))",
-                SCHEMA_VERSION, len(needed),
+                SCHEMA_VERSION, len(statements),
             )
         try:
             cursor.execute(
@@ -2245,10 +2897,9 @@ class EnviroSensorLogger:
             self._ensure_deque_locked()
             if not self.batch_data:
                 self._batch_enqueued_monotonic = time.monotonic()
-            if reading["reading_uuid"] not in {
-                r.get("reading_uuid") for r in self.batch_data
-            }:
+            if reading["reading_uuid"] not in self._queued_uuids:
                 self.batch_data.append(reading)
+                self._queued_uuids.add(reading["reading_uuid"])
             self._trim_queue_locked()
             should_flush = len(self.batch_data) >= self.max_batch_size or \
                 self._batch_is_stale()
@@ -2316,31 +2967,32 @@ class EnviroSensorLogger:
             reading.get("calibration_version"),
         )
 
-    def _insert_snapshot(self, conn, cursor, snapshot):
+    def _insert_snapshot(self, conn, cursor, snapshot, deadline=None):
         """Insert a snapshot, splitting around poison rows.
 
         Returns (inserted, dead_lettered) reading lists. Transient
         errors raise; permanently rejected single rows are returned as
         dead-lettered so one bad row cannot block the whole queue.
-        Each successful chunk commits immediately, and the
-        reading_uuid unique key makes retries after an ambiguous
-        commit idempotent.
+
+        The whole snapshot is one transaction with one commit:
+        splitting uses SAVEPOINTs (rolled back per poison chunk)
+        instead of committing every successful chunk, so a poison row
+        in a large backlog costs statements, not a commit/fsync per
+        chunk. If the shutdown deadline passes mid-split the
+        transaction is rolled back and DatabaseConnectionError raised;
+        nothing is half-recorded and the spool retains every reading
+        (retries are idempotent by reading_uuid regardless).
         """
         if not snapshot:
             return [], []
+        self._check_deadline(deadline, "database insert")
         try:
             cursor.executemany(
                 INSERT_READING_SQL,
                 [self._reading_values(r) for r in snapshot],
             )
-            conn.commit()
-            return list(snapshot), []
         except Error as exc:
-            try:
-                if conn.is_connected():
-                    conn.rollback()
-            except Error:
-                pass
+            self._rollback_quietly(conn)
             if not self._is_poison_error(exc):
                 raise
             if len(snapshot) == 1:
@@ -2351,13 +3003,77 @@ class EnviroSensorLogger:
                 )
                 return [], list(snapshot)
             midpoint = len(snapshot) // 2
-            inserted_a, dead_a = self._insert_snapshot(
-                conn, cursor, snapshot[:midpoint]
+            try:
+                inserted_a, dead_a = self._insert_chunk_savepoint(
+                    conn, cursor, snapshot[:midpoint], deadline
+                )
+                inserted_b, dead_b = self._insert_chunk_savepoint(
+                    conn, cursor, snapshot[midpoint:], deadline
+                )
+                inserted = inserted_a + inserted_b
+                dead = dead_a + dead_b
+            except BaseException:
+                self._rollback_quietly(conn)
+                raise
+            try:
+                self._check_deadline(deadline, "database insert")
+                conn.commit()
+            except BaseException:
+                self._rollback_quietly(conn)
+                raise
+            return inserted, dead
+        try:
+            self._check_deadline(deadline, "database insert")
+            conn.commit()
+        except BaseException:
+            self._rollback_quietly(conn)
+            raise
+        return list(snapshot), []
+
+    @staticmethod
+    def _rollback_quietly(conn):
+        try:
+            if conn.is_connected():
+                conn.rollback()
+        except Error:
+            pass
+
+    def _insert_chunk_savepoint(self, conn, cursor, chunk, deadline):
+        """Insert a chunk under a savepoint, splitting poison rows."""
+        self._check_deadline(deadline, "database insert")
+        self._refresh_watchdog_activity(
+            self._db_activity_budget(deadline)
+        )
+        self._savepoint_counter += 1
+        savepoint = f"sp_poison_{self._savepoint_counter}"
+        cursor.execute(f"SAVEPOINT {savepoint}")  # nosec B608
+        try:
+            cursor.executemany(
+                INSERT_READING_SQL,
+                [self._reading_values(r) for r in chunk],
             )
-            inserted_b, dead_b = self._insert_snapshot(
-                conn, cursor, snapshot[midpoint:]
+        except Error as exc:
+            cursor.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")  # nosec B608
+            cursor.execute(f"RELEASE SAVEPOINT {savepoint}")  # nosec B608
+            if not self._is_poison_error(exc):
+                raise
+            if len(chunk) == 1:
+                logger.error(
+                    "Reading %s permanently rejected (%s); "
+                    "dead-lettering it",
+                    chunk[0].get("reading_uuid"), exc,
+                )
+                return [], list(chunk)
+            midpoint = len(chunk) // 2
+            inserted_a, dead_a = self._insert_chunk_savepoint(
+                conn, cursor, chunk[:midpoint], deadline
+            )
+            inserted_b, dead_b = self._insert_chunk_savepoint(
+                conn, cursor, chunk[midpoint:], deadline
             )
             return inserted_a + inserted_b, dead_a + dead_b
+        cursor.execute(f"RELEASE SAVEPOINT {savepoint}")  # nosec B608
+        return list(chunk), []
 
     def _insert_batch(self, force=False, deadline=None):
         """Insert queued readings; keep them (spooled) on transient error.
@@ -2391,12 +3107,15 @@ class EnviroSensorLogger:
         conn = None
         cursor = None
         try:
-            with self._db_operation_lock:
+            with self._watchdog_activity(
+                "database-insert", self._db_activity_budget(deadline)
+            ), self._db_operation_lock:
                 conn = self.get_db_connection(deadline=deadline)
+                self._cap_connection_timeouts(conn, deadline)
                 cursor = conn.cursor()
-                self._set_statement_timeout(cursor)
+                self._set_statement_timeout(cursor, deadline=deadline)
                 inserted, dead = self._insert_snapshot(
-                    conn, cursor, snapshot
+                    conn, cursor, snapshot, deadline=deadline
                 )
         except (Error, DatabaseConnectionError) as exc:
             logger.error("Batch database error: %s", exc)
@@ -2428,9 +3147,10 @@ class EnviroSensorLogger:
                 spool.remove(
                     [r.get("reading_uuid") for r in inserted]
                 )
-                for reading in dead:
-                    spool.dead_letter(
-                        reading.get("reading_uuid"),
+                if dead:
+                    # One commit for all dead-lettered rows.
+                    spool.dead_letter_many(
+                        [r.get("reading_uuid") for r in dead],
                         "permanently rejected by database",
                     )
             except sqlite3.Error as exc:
@@ -2441,6 +3161,8 @@ class EnviroSensorLogger:
                 r for r in self.batch_data
                 if r.get("reading_uuid") not in done_uuids
             )
+            self._batch_identity = id(self.batch_data)
+            self._queued_uuids -= done_uuids
             if not self.batch_data:
                 self._batch_enqueued_monotonic = None
         self._consecutive_insert_failures = 0
@@ -2474,26 +3196,69 @@ class EnviroSensorLogger:
         Returns (days_rolled_up, complete). Retention must not prune
         until this reports complete, otherwise a Pi that was off for a
         weekend would lose those days' raw rows un-summarised.
+
+        Range-based instead of scanning every reading: MIN/MAX
+        timestamp (index endpoints) bound the candidate days, one
+        range query fetches existing summary dates, and each missing
+        day is probed with an indexed timestamp-range EXISTS. With
+        summaries up to date this touches no reading rows at all,
+        however large sensor_readings grows.
         """
         today = datetime.now(timezone.utc).date()
+        today_start = datetime.combine(today, dt_time.min)
         rows = self._query_maintenance(
-            "SELECT DISTINCT DATE(timestamp) FROM sensor_readings "
-            "WHERE timestamp < %s AND DATE(timestamp) NOT IN "
-            "(SELECT date FROM sensor_daily_stats) "
-            "ORDER BY 1 LIMIT %s",
-            (datetime.combine(today, dt_time.min), int(limit) + 1),
-            "rollup backfill scan",
+            "SELECT MIN(timestamp), MAX(timestamp) FROM sensor_readings "
+            "WHERE timestamp < %s",
+            (today_start,),
+            "rollup backfill range",
         )
-        days = []
-        for row in rows or []:
+        if not rows or rows[0][0] is None or rows[0][1] is None:
+            return 0, True
+        first_day = rows[0][0]
+        last_day = rows[0][1]
+        if isinstance(first_day, datetime):
+            first_day = first_day.date()
+        if isinstance(last_day, datetime):
+            last_day = last_day.date()
+        if not isinstance(first_day, date) \
+                or not isinstance(last_day, date) \
+                or last_day < first_day:
+            return 0, True
+        last_day = min(last_day, today - timedelta(days=1))
+        summary_rows = self._query_maintenance(
+            "SELECT date FROM sensor_daily_stats "
+            "WHERE date >= %s AND date <= %s",
+            (first_day, last_day),
+            "rollup backfill summaries",
+        )
+        summarised = set()
+        for row in summary_rows or []:
             value = row[0]
             if isinstance(value, datetime):
                 value = value.date()
             if isinstance(value, date):
-                days.append(value)
-        complete = len(days) <= limit
-        for day in days[:limit]:
-            self.rollup_daily_stats(day)
+                summarised.add(value)
+        days = []
+        day = first_day
+        while day <= last_day and len(days) <= limit:
+            if day not in summarised:
+                self._refresh_watchdog_activity(
+                    self._db_activity_budget()
+                )
+                start = datetime.combine(day, dt_time.min)
+                exists = self._query_maintenance(
+                    "SELECT 1 FROM sensor_readings "
+                    "WHERE timestamp >= %s AND timestamp < %s LIMIT 1",
+                    (start, start + timedelta(days=1)),
+                    "rollup backfill day probe",
+                )
+                if exists:
+                    days.append(day)
+            day += timedelta(days=1)
+        complete = len(days) <= limit and day > last_day
+        for rollup_day in days[:limit]:
+            self._refresh_watchdog_activity(self._db_activity_budget())
+            self.rollup_daily_stats(rollup_day)
         if days:
             logger.info(
                 "Daily rollup backfilled %d day(s)%s",
@@ -2515,6 +3280,7 @@ class EnviroSensorLogger:
             timedelta(days=retention)
         total_deleted = 0
         for _ in range(100):
+            self._refresh_watchdog_activity(self._db_activity_budget())
             deleted = self._execute_maintenance(
                 "DELETE FROM sensor_readings WHERE timestamp < %s LIMIT 1000",
                 (cutoff,), "retention cleanup",
@@ -2533,7 +3299,9 @@ class EnviroSensorLogger:
         conn = None
         cursor = None
         try:
-            with self._db_operation_lock:
+            with self._watchdog_activity(
+                "maintenance", self._db_activity_budget()
+            ), self._db_operation_lock:
                 conn = self.get_db_connection()
                 cursor = conn.cursor()
                 self._set_statement_timeout(cursor)
@@ -2553,7 +3321,9 @@ class EnviroSensorLogger:
         conn = None
         cursor = None
         try:
-            with self._db_operation_lock:
+            with self._watchdog_activity(
+                "maintenance", self._db_activity_budget()
+            ), self._db_operation_lock:
                 conn = self.get_db_connection()
                 cursor = conn.cursor()
                 self._set_statement_timeout(cursor)
@@ -2591,10 +3361,16 @@ class EnviroSensorLogger:
             self._next_maintenance_monotonic = now + MAINTENANCE_RETRY_SECONDS
             return False
         try:
-            _, complete = self.rollup_missing_daily_stats()
-            if complete:
-                self.cleanup_old_data()
-            else:
+            # Activity refreshed between statements/days inside, so a
+            # long backfill keeps watchdog pings flowing; a single
+            # statement overrunning its timeout budget stops them.
+            with self._watchdog_activity(
+                "maintenance", self._db_activity_budget()
+            ):
+                _, complete = self.rollup_missing_daily_stats()
+                if complete:
+                    self.cleanup_old_data()
+            if not complete:
                 logger.warning(
                     "Rollup backfill incomplete; skipping retention "
                     "pruning so un-summarised rows are not deleted"
@@ -2609,7 +3385,7 @@ class EnviroSensorLogger:
     # -- async wrappers ---------------------------------------------------
     def _get_executor(self):
         if self._executor is None:
-            self._executor = ThreadPoolExecutor(
+            self._executor = _DaemonExecutor(
                 max_workers=self.config.async_executor_workers,
                 thread_name_prefix="sensor-logger",
             )
@@ -2659,6 +3435,10 @@ class EnviroSensorLogger:
         self._install_signal_handlers()
         self._stop_event.clear()
         self._shutdown_done = False
+        self._shutdown_deadline_monotonic = None
+        self._ready_sent = False
+        self._spool_closed = False
+        self._touch_loop_heartbeat()
         logger.info(
             "Starting %ssensor logger (version %s)...",
             "async " if self.use_async else "", VERSION,
@@ -2671,8 +3451,9 @@ class EnviroSensorLogger:
         self._start_prometheus()
         self._load_spool()
         self.running = True
-        sd_notify("READY=1")
-        self._notify_watchdog()
+        # No READY yet: it is sent by the loop after sensor init and
+        # the first usable reading. The pinger only pings after that.
+        self._start_watchdog_pinger()
         try:
             if self.use_async:
                 self._run_async()
@@ -2697,9 +3478,11 @@ class EnviroSensorLogger:
         interval = max(float(self.reading_interval), 0.0)
         deadline = time.monotonic()
         while not self._stop_event.is_set():
+            self._touch_loop_heartbeat()
             self._notify_watchdog()
             try:
                 sensor_data = self.read_sensors()
+                self._maybe_send_ready(sensor_data)
                 if sensor_data:
                     self.log_to_database(sensor_data)
                 self.maybe_flush()
@@ -2732,9 +3515,11 @@ class EnviroSensorLogger:
         cancelled = False
         try:
             while not self._stop_event.is_set():
+                self._touch_loop_heartbeat()
                 self._notify_watchdog()
                 try:
                     sensor_data = await self.read_sensors_async()
+                    self._maybe_send_ready(sensor_data)
                     if sensor_data:
                         await self.log_to_database_async(sensor_data)
                     await self._run_in_executor(self.maybe_flush)
@@ -2751,8 +3536,13 @@ class EnviroSensorLogger:
                 now = time.monotonic()
                 if deadline <= now:
                     deadline = now + interval if interval else now
-                # Chunked sleep so the stop event is noticed promptly.
+                # Chunked sleep so the stop event is noticed promptly
+                # and the heartbeat/watchdog stay fresh through a long
+                # READING_INTERVAL (the pinger thread also covers the
+                # executor-bound parts of the cycle).
                 while not self._stop_event.is_set():
+                    self._touch_loop_heartbeat()
+                    self._notify_watchdog()
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
@@ -2773,7 +3563,9 @@ class EnviroSensorLogger:
                         asyncio.shield(
                             self._run_in_executor(self._flush_for_shutdown)
                         ),
-                        timeout=self.config.shutdown_flush_timeout_seconds + 5,
+                        # Shared deadline with run()'s close(): total
+                        # flush stays inside the shutdown budget.
+                        timeout=self.config.shutdown_flush_timeout_seconds,
                     )
                     if not flushed:
                         logger.error(
@@ -2787,8 +3579,10 @@ class EnviroSensorLogger:
                     )
             # If the shielded flush timed out its thread may still be
             # using the pool/executor: do not close either under it and
-            # do not claim shutdown is done. run()'s close() retries
-            # within its own budget; the spool keeps any remainder.
+            # do not claim shutdown is done. run()'s close() then
+            # finishes up without a fresh flush budget (the shared
+            # deadline has passed; daemon workers cannot block exit);
+            # the spool keeps any remainder.
             lock_acquired = self._db_operation_lock.acquire(
                 blocking=False
             )
@@ -2807,7 +3601,9 @@ class EnviroSensorLogger:
                         wait=False, cancel_futures=True
                     )
                     self._executor = None
-                self._shutdown_done = True
+                # _shutdown_done deliberately left False: run()'s
+                # close() still has to stop the watchdog pinger and
+                # close the spool (batch is empty, so no re-flush).
             self.running = False
             self._mark_unhealthy()
             if cancelled:

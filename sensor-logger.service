@@ -26,21 +26,27 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-# Type=notify + watchdog: logger.py sends sd_notify READY=1 once it is
-# actually logging, then WATCHDOG=1 pings (at well under half the
-# WatchdogSec interval) for as long as its main loop is alive. If the
-# loop hangs -- deadlocked sensor bus, wedged DB call -- the pings stop,
-# systemd kills the process after WatchdogSec, and Restart=on-failure
-# below brings it back. Without this a hung logger looked "active"
-# forever while recording nothing.
+# Type=notify + watchdog: logger.py sends sd_notify READY=1 only after
+# sensor init and the first usable reading, then WATCHDOG=1 pings
+# (every 30s) only while readings keep succeeding and the main loop /
+# a bounded maintenance, migration or DB operation keeps progressing.
+# A hung sensor group blocks pings until its thread returns, so a
+# wedged I2C/serial bus is restarted instead of pinging forever on the
+# surviving sensors; a sensor that fails cleanly sets health to 0 but
+# does not block pings (restarting cannot fix a dead sensor). Long
+# READING_INTERVAL waits and long maintenance/migration keep pinging.
+# If pings stop, systemd kills the process after WatchdogSec and
+# Restart=on-failure below brings it back. Without this a hung logger
+# looked "active" forever while recording nothing.
 # NOTE: this requires a logger.py that implements sd_notify. Pairing
 # this unit with an older logger means READY never arrives and systemd
 # fails the start at TimeoutStartSec -- upgrade both together.
 Type=notify
 NotifyAccess=main
 WatchdogSec=180
-# Generous start budget: sensor/DB initialisation on a Pi Zero can be
-# slow, but a logger that has not signalled READY in 3 minutes is stuck.
+# Generous start budget: sensor initialisation plus the first reading
+# on a Pi Zero can be slow, but a logger that has not signalled READY
+# in 3 minutes is stuck (or every sensor is failing).
 TimeoutStartSec=180
 # Rewritten by setup.sh to the user who ran it.
 User=pi

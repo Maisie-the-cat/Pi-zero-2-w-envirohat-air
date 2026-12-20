@@ -3,6 +3,54 @@
 Changes to the Pi-zero-2-w-envirohat-air repository (Enviro+ Air HAT sensor
 logger for Raspberry Pi Zero 2 W).
 
+## Unreleased — PR #29 re-review fixes (on 1.3.0)
+
+- **Schema migration no longer silently succeeds with both tables
+  missing** (fresh database, no CREATE privilege): startup fails
+  clearly naming the missing table(s) and telling the operator to
+  import `connectDB.sql` as admin. The `reading_uuid` index is verified
+  to be unique on that column (a non-unique or wrong-column index is
+  corrected), and missing columns are added with one multi-spec
+  `ALTER` per table.
+- **Watchdog proves progress.** `READY=1` is sent only after sensor
+  init and the first usable reading. `WATCHDOG=1` pings require recent
+  reading success plus a fresh loop heartbeat or a bounded,
+  progressing maintenance/migration/DB activity, so long
+  `READING_INTERVAL` waits (sync and async) and long
+  maintenance/migration are not false-killed. A hung sensor group
+  blocks pings until its thread returns, so a wedged bus is restarted
+  instead of pinging forever on the surviving sensors; a sensor that
+  fails cleanly sets health to 0 (partial sensor death is now visible
+  in `sensor_logger_sensor_health`/`sensor_logger_health`) without
+  blocking pings. Worker threads are daemon threads, so a wedged
+  sensor/DB call cannot block process exit.
+- **I2C serialised:** BME280/light/gas share the bus and are read
+  sequentially in one thread; PMS5003 and CPU temperature still run in
+  parallel with that group.
+- **Shutdown deadline enforced inside DB work:** one shared flush
+  deadline caps setup retries, pool/statement timeouts and poison-row
+  splitting (which now uses savepoints with a single commit instead of
+  committing every chunk).
+- **Spool hardening:** dead-letter rows are capped
+  (`SPOOL_DEAD_LETTER_MAX`, default 1000, oldest pruned); a transient
+  spool read/open error is retried instead of disabling replay for the
+  run; relative `SPOOL_PATH` is anchored beside `logger.py`; closing
+  the spool cannot be resurrected by a late call. Adds commit
+  `synchronous=FULL` in WAL mode; removal/dead-letter/prune commits
+  use `synchronous=NORMAL` (self-healing on replay), roughly halving
+  spool fsyncs. Queue metrics are O(1) and the duplicate check no
+  longer rebuilds a set per reading; the daily-rollup backfill scan is
+  range-based instead of scanning every reading.
+- **`CALIBRATION_VERSION` over 64 characters fails startup** naming
+  the variable, instead of being rejected/truncated per insert.
+- **`backup.sh`:** exported environment variables take precedence over
+  `.env`; the partial file is `mktemp`-created inside `BACKUP_DIR`
+  (planted symlinks never followed) and published by hard link, so
+  same-second reruns get a suffixed name instead of overwriting;
+  pruning failure warns without failing the backup; passwords (and
+  other option-file values) containing newlines are rejected and other
+  special characters are escaped.
+
 ## Unreleased — 1.2.0
 
 Review-fix release. Behaviour changes are called out because some of them
