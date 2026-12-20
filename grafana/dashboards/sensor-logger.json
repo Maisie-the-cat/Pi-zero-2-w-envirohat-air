@@ -1,0 +1,25 @@
+{
+  "title": "Enviro+ Sensor Logger",
+  "uid": "enviro-sensor-logger",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "panels": [
+    {"type": "timeseries", "title": "Temperature (C, compensated + raw)",
+     "datasource": {"type": "mysql", "uid": "sensor-data"},
+     "targets": [{"rawSql": "SELECT timestamp AS time, temperature, temperature_raw FROM sensor_readings WHERE $__timeFilter(timestamp) ORDER BY timestamp", "format": "time_series"}],
+     "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8}},
+    {"type": "timeseries", "title": "Humidity (% RH)",
+     "datasource": {"type": "mysql", "uid": "sensor-data"},
+     "targets": [{"rawSql": "SELECT timestamp AS time, humidity FROM sensor_readings WHERE $__timeFilter(timestamp) ORDER BY timestamp", "format": "time_series"}],
+     "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8}},
+    {"type": "timeseries", "title": "PM2.5 (ug/m3)",
+     "datasource": {"type": "mysql", "uid": "sensor-data"},
+     "targets": [{"rawSql": "SELECT timestamp AS time, pm25 FROM sensor_readings WHERE $__timeFilter(timestamp) ORDER BY timestamp", "format": "time_series"}],
+     "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8}},
+    {"type": "timeseries", "title": "Pressure (hPa)",
+     "datasource": {"type": "mysql", "uid": "sensor-data"},
+     "targets": [{"rawSql": "SELECT timestamp AS time, pressure FROM sensor_readings WHERE $__timeFilter(timestamp) ORDER BY timestamp", "format": "time_series"}],
+     "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8}}
+  ]
+}

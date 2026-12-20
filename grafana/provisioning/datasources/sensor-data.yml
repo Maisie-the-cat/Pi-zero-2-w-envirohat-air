@@ -1,0 +1,20 @@
+apiVersion: 1
+# Provisioned by Grafana.sh. Use a dedicated SELECT-only DB user for
+# Grafana, never the logger's DELETE-capable account:
+#   CREATE USER 'grafana_ro'@'localhost' IDENTIFIED BY '...';
+#   GRANT SELECT ON sensor_data.* TO 'grafana_ro'@'localhost';
+# Set GRAFANA_DB_USER / GRAFANA_DB_PASSWORD in grafana-server's
+# environment (e.g. /etc/default/grafana-server) before starting.
+datasources:
+  - name: Sensor Data
+    uid: sensor-data
+    type: mysql
+    access: proxy
+    url: localhost:3306
+    database: sensor_data
+    user: ${GRAFANA_DB_USER}
+    secureJsonData:
+      password: ${GRAFANA_DB_PASSWORD}
+    jsonData:
+      timeInterval: 60s
+    editable: true

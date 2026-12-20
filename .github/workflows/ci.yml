@@ -1,13 +1,20 @@
 name: CI
 
-# Test CI: unit tests must pass on every push and pull request, not just
-# the security scans. Hardware dependencies (requirements-hardware.txt)
-# are deliberately NOT installed here -- they only build on a Raspberry
-# Pi, and the unit tests mock the sensors. requirements.txt is kept
+# Test CI: unit tests must pass before merge and on main, not just the
+# security scans. Hardware dependencies (requirements-hardware.txt) are
+# deliberately NOT installed here -- they only build on a Raspberry Pi,
+# and the unit tests mock the sensors. requirements.txt is kept
 # hardware-free for exactly this reason.
+#
+# Push runs are limited to main: a push to a branch with an open pull
+# request would otherwise run every job twice (once for the push, once
+# for the pull request) for the identical commit. Branch work is covered
+# by the pull_request trigger; use workflow_dispatch to test a branch
+# that has no pull request yet.
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -26,8 +33,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.11 is what Raspberry Pi OS (Bookworm) ships; 3.12 is current.
-        python-version: ['3.11', '3.12']
+        # 3.11 is what Raspberry Pi OS (Bookworm) ships; 3.13 is what
+        # newer Raspberry Pi OS releases ship. The hash-pinned lockfile
+        # must contain a wheel hash for every version listed here --
+        # mysql-connector-python is the only platform-specific package,
+        # the rest are pure Python. If a future bump drops a version,
+        # pip fails loudly here rather than silently skipping it.
+        python-version: ['3.11', '3.12', '3.13']
 
     steps:
       - name: Check out repository
@@ -68,5 +80,107 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # shellcheck is preinstalled on GitHub's Ubuntu runners.
+      # This is the ONLY ShellCheck job: security.yml used to duplicate
+      # it verbatim, so every push paid for the same lint twice.
       - name: Run ShellCheck on all shell scripts
-        run: shellcheck setup.sh Grafana.sh tests/run_tests.sh
+        run: shellcheck setup.sh Grafana.sh backup.sh tests/run_tests.sh
+
+  mariadb-integration:
+    name: MariaDB integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    # Real MariaDB, because the unit tests mock the database and so
+    # cannot catch schema/SQL drift between logger.py and connectDB.sql.
+    # The passwords below are throwaway credentials for an ephemeral,
+    # network-isolated CI service container -- never reuse them.
+    services:
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: ci-root-password-not-a-secret
+          # connectDB.sql creates sensor_data itself; this only makes
+          # the server create it up front so the healthcheck target and
+          # the imported schema agree on the name.
+          MARIADB_DATABASE: sensor_data
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    env:
+      # Contract with tests/test_mariadb_integration.py: the test module
+      # is gated on these variables and skips when they are absent, so
+      # local unit-test runs need no database. Keep the names in sync.
+      SENSOR_LOGGER_TEST_DB_HOST: 127.0.0.1
+      SENSOR_LOGGER_TEST_DB_PORT: '3306'
+      SENSOR_LOGGER_TEST_DB_USER: sensor_user
+      SENSOR_LOGGER_TEST_DB_PASSWORD: ci-sensor-password-not-a-secret
+      SENSOR_LOGGER_TEST_DB_NAME: sensor_data
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-lock.txt
+
+      - name: Install runtime and test dependencies
+        run: >-
+          python -m pip install --disable-pip-version-check
+          --only-binary=:all: --require-hashes
+          -r requirements-lock.txt
+
+      # The runner image's MySQL client is not guaranteed to be present
+      # or MariaDB-compatible, so install the MariaDB client explicitly.
+      - name: Install MariaDB client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mariadb-client
+
+      # The service healthcheck gates job start, but the published port
+      # can still lag behind; poll with a real query before importing.
+      - name: Wait for MariaDB to accept connections
+        env:
+          MYSQL_PWD: ci-root-password-not-a-secret
+        run: |
+          for attempt in $(seq 1 30); do
+            if mysql -h 127.0.0.1 -P 3306 -u root -N -e 'SELECT 1' >/dev/null 2>&1; then
+              echo "MariaDB is ready (attempt $attempt)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "MariaDB did not become ready in time" >&2
+          exit 1
+
+      # Import the authoritative schema exactly as an admin would on the
+      # Pi, then create the runtime user with the same least-privilege
+      # grants setup.sh gives it (plus EXECUTE for the rollup procedure),
+      # so the integration tests exercise production privileges rather
+      # than root. '%' host because the job container reaches the service
+      # over the Docker bridge, not localhost.
+      - name: Import schema and create runtime user
+        env:
+          MYSQL_PWD: ci-root-password-not-a-secret
+        run: |
+          mysql -h 127.0.0.1 -P 3306 -u root < connectDB.sql
+          mysql -h 127.0.0.1 -P 3306 -u root <<'SQL'
+          CREATE USER IF NOT EXISTS 'sensor_user'@'%'
+            IDENTIFIED BY 'ci-sensor-password-not-a-secret';
+          ALTER USER 'sensor_user'@'%'
+            IDENTIFIED BY 'ci-sensor-password-not-a-secret';
+          GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE
+            ON sensor_data.* TO 'sensor_user'@'%';
+          FLUSH PRIVILEGES;
+          SQL
+
+      - name: Run MariaDB integration tests
+        run: python -m pytest tests/test_mariadb_integration.py -v

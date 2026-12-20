@@ -2,6 +2,11 @@
 # Unit tests need no MySQL server, Raspberry Pi hardware, or network access:
 # hardware libraries are stubbed in tests/conftest.py and the database is mocked.
 # Runtime versions mirror requirements.txt; keep them in sync when bumping.
+# This file is an input to requirements-lock.txt (pip-compile
+# --generate-hashes, see that file's header): install the lockfile with
+# --require-hashes rather than this file directly, so test dependencies
+# are hash-verified too. Regenerate the lockfile after changing either
+# input file.
 pytest==9.2.0
 python-dotenv==1.2.4
 prometheus-client==0.26.0

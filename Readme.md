@@ -1,6 +1,6 @@
 # Enviro+ Air HAT Sensor Logger for Raspberry Pi Zero 2 W
 
-Version 1.2.0. A Python logger that reads a Pimoroni Enviro+ Air HAT on a
+Version 1.3.0 (schema v2). A Python logger that reads a Pimoroni Enviro+ Air HAT on a
 Raspberry Pi Zero 2 W (the board this repository is named for) and stores the
 readings in MySQL/MariaDB, with optional Prometheus metrics and Grafana
 visualisation.
@@ -56,8 +56,12 @@ Prometheus endpoint exposes logger health and current values.
 - Per-reading UTC timestamps, preserved through batching and outages.
 - Batched, parameterised inserts; a partial batch is flushed once its oldest
   reading is `BATCH_MAX_AGE_SECONDS` old (default 300 s).
-- Bounded in-memory queue during database outages (`MAX_QUEUED_READINGS`,
-  default 1000, drop-oldest) with exponential backoff and jitter on retries.
+- Bounded queue during database outages (`MAX_QUEUED_READINGS`, default 1000,
+  drop-oldest) backed by a persistent on-disk spool (`sensor_spool.sqlite3`),
+  so a power cut replays queued readings instead of losing them. Inserts are
+  idempotent by `reading_uuid`; permanently rejected rows are dead-lettered
+  in the spool (bounded by `SPOOL_DEAD_LETTER_MAX`, oldest pruned) instead
+  of blocking every later batch.
 - Per-sensor failure isolation: NaN/inf and out-of-range values become
   `NULL`, one dead sensor does not lose the rest of the reading.
 - Optional PMS5003 sampling interval (fan/laser life) and BME280
@@ -141,9 +145,9 @@ Booleans accept `1/true/yes/on` and `0/false/no/off` (case-insensitive).
 | `DB_HOST` | `localhost` | MySQL/MariaDB host. Required, non-empty. |
 | `DB_PORT` | `3306` | MySQL/MariaDB port, 1–65535. Honoured in the connection config. |
 | `DB_USER` | `sensor_user` | Database user. Required, non-empty. |
-| `DB_PASSWORD` | *(empty)* | Database password. Avoid `${` and newlines (python-dotenv interpolation). |
+| `DB_PASSWORD` | *(required)* | Database password. Empty and placeholder values (`CHANGE_ME` etc.) are rejected at startup. Avoid `${` and newlines. |
 | `DB_NAME` | `sensor_data` | Database name. Required, non-empty. |
-| `CONNECTION_POOL_SIZE` | `2` | Connection pool size, ≥ 1. Small on purpose: one process on a Pi Zero. |
+| `CONNECTION_POOL_SIZE` | `1` | Connection pool size, ≥ 1. Small on purpose: one process on a Pi Zero. |
 | `CONNECTION_POOL_NAME` | `sensor_pool` | Pool name. |
 | `DB_RETRY_ATTEMPTS` | `5` | Database connect/insert retry attempts (backoff with jitter between them). |
 | `DB_RETRY_DELAY` | `5` | Base retry delay in seconds; doubles each attempt, plus jitter. |
@@ -172,8 +176,23 @@ Booleans accept `1/true/yes/on` and `0/false/no/off` (case-insensitive).
 | `PROMETHEUS_BIND_ADDRESS` | `127.0.0.1` | Metrics bind address. Leave on loopback; the endpoint has no authentication. Advanced. |
 | `SHUTDOWN_FLUSH_TIMEOUT_SECONDS` | `20` | Time budget for flushing the pending batch on shutdown, 1–29 (must stay under the systemd stop timeout). Advanced. |
 | `ASYNC_EXECUTOR_WORKERS` | `2` | Thread-pool size in async mode, 1–4. Advanced. |
+| `DB_STATEMENT_TIMEOUT_SECONDS` | `30` | Bounds every DB statement (connector read/write timeouts + MariaDB `max_statement_time`). |
+| `SENSOR_READ_TIMEOUT_SECONDS` | `10` | Per-sensor read timeout; a hung sensor yields NULLs, never hangs the logger. |
+| `DB_SSL_MODE` | `disabled` | `disabled`/`preferred`/`required`/`verify_ca`/`verify_identity`. Use `required`+ when `DB_HOST` is not local (a warning is logged otherwise). |
+| `DB_SSL_CA` / `DB_SSL_CERT` / `DB_SSL_KEY` | *(unset)* | TLS CA / client certificate / key paths. CA is required for `verify_*` modes. |
+| `SPOOL_ENABLED` / `SPOOL_PATH` | `true` / `sensor_spool.sqlite3` | Persistent reading spool (power-loss replay, dead-letter store). A relative `SPOOL_PATH` is anchored beside `logger.py`, not the caller's cwd, so manual runs and the service share one spool. |
+| `SPOOL_DEAD_LETTER_MAX` | `1000` | Dead-lettered readings kept in the spool for inspection; oldest pruned beyond the cap. |
+| `CALIBRATION_VERSION` | *(unset)* | Free-text label stored per row with the compensation factor (provenance). At most 64 characters; longer fails startup. |
+| `ALTITUDE_METRES` | *(unset)* | Station altitude; enables the derived sea-level-pressure gauge. |
+| `PROMETHEUS_ALLOW_NON_LOOPBACK` | `false` | Must be `true` to bind metrics off loopback (unauthenticated endpoint). |
+| `BACKUP_DIR` | `./backups` | Where `backup.sh` writes dumps. Point it off the microSD card (USB/NAS/other machine); the script warns if it shares a filesystem with the checkout. |
+| `BACKUP_RETENTION_DAYS` | `30` | `backup.sh` deletes this database's dumps older than this after a successful backup. `0` disables pruning. |
 
-Never commit `.env`; it is already in `.gitignore`.
+Never commit `.env`; it is already in `.gitignore`. The logger loads `.env`
+from beside `logger.py` (or `$ENV_FILE`), not the caller's cwd. Under systemd
+`/etc/sensor-logger.env` wins; if it differs from the checkout `.env` the
+logger warns about the drift — re-run `setup.sh` or copy the file over
+(mode 600) after editing.
 
 ## Usage
 
@@ -197,8 +216,37 @@ systemctl status sensor-logger.service
 journalctl -u sensor-logger.service -f
 ```
 
+The unit is `Type=notify` with `WatchdogSec=180`: the logger sends
+`READY=1` only after sensor init and the first usable reading, then
+`WATCHDOG=1` pings only while readings keep succeeding and the loop (or a
+bounded maintenance/migration/DB operation) keeps progressing. A hung
+sensor group blocks pings until its thread returns, so a wedged bus is
+restarted instead of pinging forever on the surviving sensors; a sensor
+that fails cleanly sets health to 0 but does not block pings. Long
+`READING_INTERVAL` waits and long maintenance/migration keep pinging, so
+they are not false-killed. Upgrade the unit and logger together.
 Under systemd the console log already lands in the journal, so the unit turns
 file logging off to avoid writing everything twice.
+
+### Backups
+
+`./backup.sh` writes a timestamped, gzipped `mysqldump` to `BACKUP_DIR`
+(default `./backups` beside the script), reading `DB_*` from `.env`;
+variables already exported in the environment take precedence over `.env`.
+The dump lands in a `mktemp`-created `.partial` file inside `BACKUP_DIR`
+first (a planted symlink is never followed) and is hard-linked to its
+final name only on success, so a failed run never leaves a truncated file
+that looks like a backup and a same-second rerun gets a suffixed name
+instead of overwriting. Passwords containing a newline are rejected
+(option-file injection); other special characters are escaped. After a
+successful backup, dumps older than `BACKUP_RETENTION_DAYS` (default 30,
+`0` disables) are pruned, so scheduled backups do not fill the card; a
+pruning failure warns but does not fail the backup.
+Keep backups **off the microSD card** — set `BACKUP_DIR` to a USB drive,
+NAS mount or another machine; same-card backups do not survive card
+failure, and the script warns when `BACKUP_DIR` shares a filesystem with
+the checkout. Restore with
+`gunzip -c backups/sensor_data-YYYYmmdd-HHMMSS.sql.gz | mysql -u root -p sensor_data`.
 
 ## Temperature Compensation
 
@@ -272,17 +320,24 @@ CPU load all change the coupling. To calibrate:
   queued readings are dropped and the drop is logged/counted. Memory use is
   therefore bounded, but a long enough outage does lose the oldest data —
   that is the deliberate trade-off on a 512 MB Pi.
-- **Health:** `sensor_logger_health` goes to 0 on failures and recovers to 1
-  on the next successful reading/insert; `sensor_last_success_timestamp_seconds`
-  shows when the last good reading happened, which is the better alert signal.
+- **Health:** `sensor_logger_health` goes to 0 on failures — including
+  *partial* sensor death (one sensor down, the rest still recording; a
+  PMS5003 skipped by its sampling interval does not count) — and recovers
+  to 1 on the next fully successful reading/insert;
+  `sensor_last_success_timestamp_seconds` shows when the last good reading
+  happened, which is the better alert signal.
 - **Prometheus bind failure:** metrics are disabled for that run and the
   failure is logged. The logger never silently moves to a different port, so
   a scrape target either works at the configured port or is visibly down.
 - **Shutdown:** SIGTERM/SIGINT only set the stop flag (no database I/O inside
   the signal handler). The main loop then exits and the pending batch is
-  flushed — awaited in async mode — before connections close. A reading taken
-  but not yet batched is therefore written on a clean stop; it is only lost
-  on power loss / `SIGKILL`.
+  flushed — awaited in async mode — within one shared
+  `SHUTDOWN_FLUSH_TIMEOUT_SECONDS` budget that is enforced inside DB
+  setup retries, statement timeouts and insert splitting, not just
+  between attempts. Worker threads are daemon threads, so a wedged
+  sensor/DB call cannot block process exit. A reading taken but not yet
+  batched is therefore written on a clean stop; queued readings survive
+  power loss via the spool and replay on the next start.
 
 ## Async Mode
 
@@ -293,8 +348,10 @@ store, then sleep — but the blocking sensor and database calls run in a
 thread-pool executor (`run_in_executor`) so the event loop itself is not
 blocked while they run, and the shutdown flush is awaited.
 
-What it does **not** do: it does not read sensors concurrently (the Enviro+
-libraries are synchronous and share I2C/SPI buses), and it does not make a
+In both modes the BME280/light/gas group is read serially in one thread
+(they share the I2C bus), while the PMS5003 serial read and CPU
+temperature run in parallel with it, each group bounded by its timeout.
+What async does **not** do: make a
 single reading cycle faster. It can help only if database latency is high
 (e.g. MariaDB on another machine over a slow link) and you want the loop to
 stay responsive during inserts; on a Pi Zero with a local database it adds
@@ -314,8 +371,13 @@ curl http://localhost:8000/metrics
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `sensor_logger_info` | Info | Version (1.2.0) and mode flags |
-| `sensor_logger_health` | Gauge | 1 = healthy, 0 = unhealthy; recovers on success |
+| `sensor_logger_info` | Info | Version (1.3.0) and mode flags |
+| `sensor_logger_health` | Gauge | 1 only if every expected sensor worked **and** the database is not known-failing |
+| `sensor_logger_sensor_health` / `sensor_logger_db_health` | Gauge | Split health: last sensor read (0 on partial sensor death) / last DB insert |
+| `sensor_last_sensor_success_timestamp_seconds` / `sensor_last_db_success_timestamp_seconds` | Gauge | Split last-success times |
+| `sensor_last_success_by_sensor_timestamp_seconds{sensor}` | Gauge | Per-sensor last success (staleness alerting) |
+| `sensor_readings_queued` / `sensor_spool_pending_readings` | Gauge | Queue and spool depth |
+| `sensor_readings_dead_lettered_total` / `sensor_read_timeouts_total` | Counter | Poison rows parked / sensor reads timed out |
 | `sensor_last_success_timestamp_seconds` | Gauge | Unix time of the last successful reading |
 | `sensor_readings_total` | Counter | Reading cycles attempted (once per cycle) |
 | `sensor_readings_dropped_total` | Counter | Readings dropped when the bounded outage queue overflowed |
@@ -324,7 +386,7 @@ curl http://localhost:8000/metrics
 | `db_inserts_total` | Counter | Rows inserted |
 | `db_inserts_failed_total` | Counter | Rows in failed insert batches |
 | `db_connection_retries_total` | Counter | Database connection retries |
-| `sensor_temperature_celsius` (compensated), `sensor_temperature_raw_celsius` (raw BME280), `sensor_pressure_hpa`, `sensor_humidity_percent`, `sensor_light_lux`, `sensor_gas_oxidising`, `sensor_gas_reducing`, `sensor_gas_nh3`, `sensor_pm1_ugm3`, `sensor_pm25_ugm3`, `sensor_pm10_ugm3`, `sensor_cpu_temperature_celsius` | Gauge | Current sensor values (not updated for a `NULL` field) |
+| `sensor_temperature_celsius` (compensated), `sensor_temperature_raw_celsius` (raw BME280), `sensor_pressure_hpa`, `sensor_humidity_percent`, `sensor_light_lux`, `sensor_gas_oxidising`, `sensor_gas_reducing`, `sensor_gas_nh3`, `sensor_pm1_ugm3`, `sensor_pm25_ugm3`, `sensor_pm10_ugm3`, `sensor_cpu_temperature_celsius` | Gauge | Current sensor values; `NaN` when that sensor is down (never a frozen last value). Plus derived `sensor_dew_point_celsius`, `sensor_absolute_humidity_g_m3`, `sensor_sea_level_pressure_hpa` (needs `ALTITUDE_METRES`) |
 
 Scrape config (Prometheus on the Pi):
 
@@ -362,7 +424,10 @@ time() - sensor_last_success_timestamp_seconds
 > well-known default credentials.
 
 1. Open Grafana (via tunnel or LAN), log in, and change the admin password.
-2. Add a MySQL data source: host `localhost:3306` (or wherever MariaDB
+2. `Grafana.sh` provisions a "Sensor Data" MySQL data source and a starter
+   dashboard from `grafana/`; create the SELECT-only user it names and set
+   `GRAFANA_DB_USER`/`GRAFANA_DB_PASSWORD` for grafana-server. Or add a MySQL
+   data source manually: host `localhost:3306` (or wherever MariaDB
    runs), database `sensor_data`, the logger's read user. Prefer a dedicated
    read-only Grafana user (`SELECT` only) over reusing the logger's user.
 3. **Timezone:** timestamps are stored in **UTC** in a `DATETIME` column that
@@ -397,8 +462,9 @@ first run matches it, and a test asserts the two agree.
 | Column | Type | Notes |
 |--------|------|-------|
 | `id` | `BIGINT UNSIGNED` | Auto-increment primary key |
-| `timestamp` | `DATETIME NOT NULL` | **UTC** time the reading was taken; the table's only index (`idx_sensor_readings_timestamp`) |
-| `temperature` | `FLOAT NULL` | °C, CPU-compensated (raw value is not stored; see `sensor_temperature_raw_celsius` gauge) |
+| `reading_uuid` | `CHAR(36) NULL` | Idempotency key, unique-indexed; retries never duplicate |
+| `timestamp` | `DATETIME NOT NULL` | **UTC** time the reading was taken; indexed |
+| `temperature` | `FLOAT NULL` | °C, CPU-compensated; `temperature_raw`/`humidity_raw`, `compensation_factor` and `calibration_version` are stored alongside for reprocessing |
 | `pressure` | `FLOAT NULL` | hPa |
 | `humidity` | `FLOAT NULL` | % RH, re-expressed at the compensated temperature |
 | `light` | `FLOAT NULL` | lux |
@@ -409,17 +475,19 @@ first run matches it, and a test asserts the two agree.
 | `cpu_temp` | `FLOAT NULL` | Pi CPU °C; `NULL` if unreadable |
 
 Measurement columns are nullable on purpose: `NULL` means "no data", whereas
-`0.0` would be a plausible-looking measurement that poisons averages. The
-timestamp is the only index — dashboards query by time, and extra indexes
-would slow every insert on the Pi; add one only if `EXPLAIN` on a real query
-shows it is needed. Upgrading a pre-1.2.0 table whose measurement columns are
-`NOT NULL`: run the commented migration at the bottom of `connectDB.sql`
-once, as admin (`CREATE TABLE IF NOT EXISTS` does not alter existing tables).
+`0.0` would be a plausible-looking measurement that poisons averages. Indexes are timestamp plus the `reading_uuid` unique key. Schema v2
+migration is explicit (missing columns added in one multi-spec `ALTER`
+per table, measurement columns made NULLable, the `reading_uuid` index
+verified to be unique on that column and corrected if not, version
+recorded in `sensor_schema_version`): import `connectDB.sql` as admin on
+upgrade, or the logger migrates itself if the runtime user has ALTER; if
+a table is missing or migration is needed but not permitted it fails
+clearly at startup rather than drifting or failing every insert.
 
 ### Daily rollup
 
-`sensor_daily_stats` holds one row per UTC day (avg/min/max temperature,
-humidity, pressure; avg/max PM2.5; reading count), filled by the
+`sensor_daily_stats` holds one row per UTC day (avg/min/max and non-NULL
+count for **every** measurement, plus reading count), filled by the
 `rollup_sensor_daily_stats` procedure in `connectDB.sql`:
 
 ```sql
@@ -427,17 +495,21 @@ CALL rollup_sensor_daily_stats(NULL);          -- yesterday (UTC)
 CALL rollup_sensor_daily_stats('2026-12-11');  -- a specific UTC date
 ```
 
-It is safe to re-run for a date. Schedule it after midnight UTC via cron or
-the optional MariaDB `EVENT` at the bottom of `connectDB.sql`. `AVG`/`MIN`/
-`MAX` ignore `NULL`s, so partially-missing days still summarise correctly.
+It is safe to re-run for a date. The logger itself backfills **every**
+missing completed day daily, before any retention pruning, so a Pi that was
+off for a weekend does not lose un-summarised days; the procedure remains for
+manual/cron use. The backfill scan is range-based (index endpoints plus
+per-day timestamp-range probes), so it does not scan the whole readings
+table as it grows.
 
 ### Retention / downsampling
 
 Default `RETENTION_DAYS=0` keeps raw readings forever: at a 60 s interval
 that is ~1,440 rows/day (~525k/year), which MariaDB handles comfortably, and
 the timestamp index keeps recent-row queries fast. If SD-card space matters,
-set `RETENTION_DAYS=N` to delete raw rows older than N days — but make sure
-the daily rollup runs first, so long-term history survives in
+set `RETENTION_DAYS=N` to delete raw rows older than N days. The logger
+backfills the rollup first and skips pruning if the backfill is incomplete,
+so long-term history survives in
 `sensor_daily_stats` (one small row per day) after the raw rows are pruned.
 That rollup-then-prune combination is the downsampling path; there is no
 separate hourly table.
@@ -480,8 +552,10 @@ python3 -m pytest tests/ -q
 
 `run_tests.sh` never installs anything; if dependencies are missing it says
 so and prints the install commands. Coverage includes config validation,
-sensor-failure handling, per-reading timestamps, the bounded queue, shutdown
-flushing, health recovery, and schema consistency between `logger.py` and
+sensor-failure handling (including partial death and hung sensors),
+watchdog/READY gating, I2C serialisation, per-reading timestamps, the
+bounded queue and spool, shutdown flushing under its deadline, health
+recovery, `backup.sh`, and schema consistency between `logger.py` and
 `connectDB.sql`.
 
 GitHub Actions (`.github/workflows/ci.yml`) installs
@@ -544,7 +618,10 @@ Logs: `sensor_logger.log` (rotated, 3 × 5 MB by default),
 
 ```
 Pi-zero-2-w-envirohat-air/
-├── logger.py                  # Main sensor logger (version 1.2.0)
+├── logger.py                  # Main sensor logger (version 1.3.0)
+├── backup.sh                  # mysqldump backup (reads .env)
+├── grafana/                   # Provisioned datasource + dashboard
+├── sensor_spool.py            # Persistent reading spool (SQLite)
 ├── connectDB.sql              # Authoritative schema, daily rollup, retention notes
 ├── setup.sh                   # Guided install (database, user, service)
 ├── Grafana.sh                 # Grafana installation script

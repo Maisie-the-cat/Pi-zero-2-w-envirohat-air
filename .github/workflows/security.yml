@@ -1,7 +1,12 @@
 name: Security scans
 
+# Push runs are limited to main so a branch with an open pull request
+# does not run every scan twice for the identical commit (once for the
+# push, once for the pull request). Branch work is covered by the
+# pull_request trigger; use workflow_dispatch for a branch with no PR.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -40,7 +45,7 @@ jobs:
       - name: Run Bandit on all Python
         # B101 (assert) and B404/B603 (subprocess in the import-side-effect
         # test) are expected in test code; everything else still fails CI.
-        run: bandit -r logger.py tests/ -q --skip B101,B404,B603
+        run: bandit -r logger.py sensor_spool.py tests/ -q --skip B101,B404,B603
 
       # Audit transitive dependencies too: a vulnerable transitive pin is
       # still a vulnerability. requirements-lock.txt is hash-pinned with
@@ -60,16 +65,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  shellcheck:
-    name: ShellCheck
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # setup.sh/Grafana.sh run with sudo on the Pi; lint them like code.
-      # shellcheck is preinstalled on GitHub's Ubuntu runners.
-      - name: Run ShellCheck on all shell scripts
-        run: shellcheck setup.sh Grafana.sh tests/run_tests.sh
+      # No ShellCheck job here: ci.yml already runs it on the same
+      # triggers. setup.sh/Grafana.sh run with sudo on the Pi and are
+      # linted there; duplicating the job here only doubled the cost.
