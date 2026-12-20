@@ -3,15 +3,23 @@
 # This file is intentionally hardware-free so it installs anywhere (CI,
 # a laptop, a container) for unit tests and tooling. The Raspberry Pi /
 # Enviro+ sensor libraries live in requirements-hardware.txt; on the Pi
-# install both:
-#   pip install -r requirements.txt -r requirements-hardware.txt
-# Test/development tools live in requirements-dev.txt.
+# install the hash-pinned lockfile plus the hardware file:
+#   pip install --require-hashes --only-binary=:all: -r requirements-lock.txt
+#   pip install -r requirements-hardware.txt
+# (setup.sh and Grafana.sh do exactly this.) Test/development tools live
+# in requirements-dev.txt.
 #
-# Versions are pinned exactly. Hash pinning (--require-hashes) is not used:
-# several dependencies publish different wheels per platform/Python version
-# (and the hardware ones build from source on ARM), so a single hash set
-# would break installs on the Pi or in CI. Revisit if a lockfile tool
-# (pip-tools/uv) is adopted to generate per-platform locks.
+# Versions are pinned exactly here, and this file is an INPUT to the
+# hash-pinned lockfile: requirements-lock.txt is generated from this file
+# plus requirements-dev.txt with pip-compile --generate-hashes (see its
+# header), so it locks every transitive version and carries the wheel
+# hashes for each supported platform/Python version. CI, setup.sh and
+# Grafana.sh install runtime dependencies from that lockfile with
+# --require-hashes, never from this file directly -- installing this
+# file alone would resolve without hash verification. The lockfile also
+# contains the test dependencies (pytest and friends); that is the cost
+# of a single lock, and they are pure Python. The hardware dependencies
+# remain unhashed for the reasons given in requirements-hardware.txt.
 mysql-connector-python==26.10.0
 python-dotenv==1.2.4
 prometheus-client==0.26.0

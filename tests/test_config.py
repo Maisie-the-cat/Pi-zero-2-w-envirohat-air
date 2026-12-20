@@ -142,8 +142,8 @@ class TestLoggerInitialization:
         assert not sensor_logger.running
 
     def test_defaults(self, sensor_logger):
-        """Documented 1.2.0 defaults: interval 60, pool 2, queue 1000."""
-        assert sensor_logger.db_config["pool_size"] == 2
+        """Documented 1.2.0 defaults: interval 60, pool 1, queue 1000."""
+        assert sensor_logger.db_config["pool_size"] == 1
         assert sensor_logger.db_config["port"] == 3306
         max_queued = getattr(sensor_logger, "max_queued_readings", None)
         if max_queued is None:

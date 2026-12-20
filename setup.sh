@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Enviro+ Air HAT Sensor Logger Setup Script (version 1.2.0)
+# Enviro+ Air HAT Sensor Logger Setup Script (version 1.3.0)
 # Run this as the regular user who will run the logger (for example, pi),
 # NOT as root / with sudo: files created here (venv, .env) must belong to
 # that user. The script uses sudo itself for the steps that need it.
@@ -18,6 +18,11 @@ DB_NAME="sensor_data"
 DB_HOST="localhost"
 DB_PORT="3306"
 UPGRADE_SYSTEM="${UPGRADE_SYSTEM:-0}"
+# pip itself is pinned exactly (not "latest"): the installer that
+# verifies every other package's hash should not be an unpinned,
+# unverified download. 25.3 supports Python 3.10+, covering Raspberry
+# Pi OS Bookworm (3.11) and newer. Bump deliberately, like any pin.
+PIP_VERSION="25.3"
 
 for arg in "$@"; do
     case "$arg" in
@@ -231,9 +236,35 @@ echo
 echo "Step 4: Installing Python dependencies..."
 # shellcheck disable=SC1091  # venv activate script is generated, not in repo
 source "$SCRIPT_DIR/venv/bin/activate"
-python -m pip install --upgrade --only-binary=:all: pip -q
-python -m pip install -r "$SCRIPT_DIR/requirements.txt" -q
+python -m pip install --upgrade --only-binary=:all: "pip==$PIP_VERSION" -q
+# Runtime dependencies come from the hash-pinned lockfile with
+# --require-hashes --only-binary, exactly as in CI: every wheel is
+# verified against a reviewed hash and no package setup script runs.
+# The lock also contains the test dependencies (pytest and friends,
+# all pure Python) -- the cost of a single lock; they are harmless on
+# the Pi and make ./tests/run_tests.sh work without another install.
+# mysql-connector-python is the only platform-specific package; its
+# lock entry carries hashes for many platform/Python combinations.
+# If this Pi's architecture/Python has no matching wheel, fail loudly
+# rather than silently falling back to an unverified install.
+if ! python -m pip install --require-hashes --only-binary=:all: \
+        -r "$SCRIPT_DIR/requirements-lock.txt" -q; then
+    echo "Error: hash-verified runtime install from requirements-lock.txt failed." >&2
+    echo "The lockfile may have no wheel for this architecture/Python version." >&2
+    echo "Regenerate it on this machine (see the lockfile header) instead of" >&2
+    echo "installing requirements.txt unverified." >&2
+    exit 1
+fi
 if [[ -f "$SCRIPT_DIR/requirements-hardware.txt" ]]; then
+    # Honest limitation: the hardware direct pins are exact, but this
+    # install is NOT hash-verified and enviroplus's transitive
+    # dependencies resolve unpinned -- several hardware packages build
+    # from source on ARM, so no off-Pi hash lock exists for them yet
+    # (see requirements-hardware.txt). --no-deps is not an option: it
+    # would skip transitive libraries the HAT genuinely needs.
+    echo "Warning: hardware dependencies are pinned but not hash-verified;" >&2
+    echo "their transitive dependencies resolve at install time" >&2
+    echo "(see requirements-hardware.txt for why, and the planned fix)." >&2
     python -m pip install -r "$SCRIPT_DIR/requirements-hardware.txt" -q
 else
     echo "Warning: requirements-hardware.txt not found; sensor libraries not installed." >&2
@@ -412,6 +443,9 @@ fi
 # Step 8: Setup systemd service (optional)
 echo
 echo "Step 8: Setting up systemd service (optional)..."
+# Tracks what happened to /etc/sensor-logger.env for the final
+# instructions: installed | kept-existing | not-installed.
+SERVICE_ENV_STATE="not-installed"
 read -r -p "Do you want to set up the sensor logger as a systemd service? (y/N): " -n 1 setup_service
 printf '\n'
 if [[ "$setup_service" =~ ^[Yy]$ ]]; then
@@ -452,12 +486,38 @@ PY
 
     # The systemd copy of the environment: console logging only, since the
     # journal already captures it (avoids double-logging to an SD-card file).
+    # This copy is the drift risk: the service reads /etc/sensor-logger.env,
+    # manual runs read the checkout .env, and editing one does not update
+    # the other. So if an /etc copy already exists and differs from what
+    # we would install, ask before overwriting it -- silently clobbering
+    # hand-edited service settings (or silently keeping stale ones) are
+    # both bad outcomes.
     ENV_TMP_FILE="$(mktemp)"
     chmod 600 "$ENV_TMP_FILE"
     cp "$ENV_FILE" "$ENV_TMP_FILE"
     write_env_value "LOG_TO_FILE" "false" "$ENV_TMP_FILE"
     write_env_value "LOG_TO_CONSOLE" "true" "$ENV_TMP_FILE"
-    sudo install -m 0600 "$ENV_TMP_FILE" /etc/sensor-logger.env
+    if sudo test -e /etc/sensor-logger.env \
+            && ! sudo cmp -s "$ENV_TMP_FILE" /etc/sensor-logger.env; then
+        echo "Warning: /etc/sensor-logger.env already exists and differs from"
+        echo "$ENV_FILE (plus the service LOG_TO_* settings)."
+        echo "The service reads the /etc copy, not the checkout .env."
+        read -r -p "Overwrite /etc/sensor-logger.env with the checkout .env? (y/N): " -n 1 overwrite_env
+        printf '\n'
+        if [[ "$overwrite_env" =~ ^[Yy]$ ]]; then
+            sudo install -m 0600 "$ENV_TMP_FILE" /etc/sensor-logger.env
+            SERVICE_ENV_STATE="installed"
+            echo "✓ /etc/sensor-logger.env updated from $ENV_FILE"
+        else
+            SERVICE_ENV_STATE="kept-existing"
+            echo "Keeping existing /etc/sensor-logger.env unchanged." >&2
+            echo "The service will keep using those values, which now differ" >&2
+            echo "from $ENV_FILE. Reconcile them manually if that is not intended." >&2
+        fi
+    else
+        sudo install -m 0600 "$ENV_TMP_FILE" /etc/sensor-logger.env
+        SERVICE_ENV_STATE="installed"
+    fi
 
     for group in i2c spi gpio; do
         if ! getent group "$group" >/dev/null 2>&1; then
@@ -491,9 +551,35 @@ echo
 echo "Async mode and Prometheus are off by default; enable in .env with"
 echo "USE_ASYNC=true / ENABLE_PROMETHEUS=true if you need them."
 echo
-echo "To run tests (installs test-only dependencies):"
+# Env drift: two copies of the configuration exist and they do not sync
+# themselves. Say so plainly, with the exact resync commands, whichever
+# state Step 8 left things in.
+case "$SERVICE_ENV_STATE" in
+    installed)
+        echo "Configuration note: manual runs read $ENV_FILE, but the systemd"
+        echo "service reads /etc/sensor-logger.env (just installed from it,"
+        echo "with LOG_TO_FILE=false / LOG_TO_CONSOLE=true for the journal)."
+        ;;
+    kept-existing)
+        echo "Configuration note: manual runs read $ENV_FILE, but the systemd"
+        echo "service reads the pre-existing /etc/sensor-logger.env you chose"
+        echo "to keep. The two now differ; the service uses the /etc values."
+        ;;
+    *)
+        echo "Configuration note: manual runs read $ENV_FILE. If you install"
+        echo "the systemd service later, it will read /etc/sensor-logger.env"
+        echo "instead -- a separate copy that does not track .env edits."
+        ;;
+esac
+echo "Editing .env does NOT update the service. After changing .env,"
+echo "either re-run ./setup.sh, or resync and restart manually:"
+echo "  sudo install -m 0600 \"$ENV_FILE\" /etc/sensor-logger.env"
+echo "  # then re-apply LOG_TO_FILE=false / LOG_TO_CONSOLE=true in the"
+echo "  # /etc copy if you want journal-only logging, and:"
+echo "  sudo systemctl restart sensor-logger.service"
+echo
+echo "To run tests (pytest is already installed from the lockfile):"
 echo "  source venv/bin/activate"
-echo "  pip install -r requirements-dev.txt"
 echo "  ./tests/run_tests.sh"
 echo
 echo "For more information, see Readme.md"

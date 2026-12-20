@@ -1,7 +1,9 @@
 # Hardware dependencies for the Enviro+ Air HAT on a Raspberry Pi.
 #
-# Install on the Pi together with the runtime dependencies:
-#   pip install -r requirements.txt -r requirements-hardware.txt
+# Install on the Pi together with the hash-pinned runtime lockfile
+# (setup.sh and Grafana.sh do this for you):
+#   pip install --require-hashes --only-binary=:all: -r requirements-lock.txt
+#   pip install -r requirements-hardware.txt
 #
 # Do NOT install this file in CI or on a non-Pi machine: RPi.GPIO only
 # builds/works on Raspberry Pi hardware, and enviroplus pulls in further
@@ -10,8 +12,17 @@
 # so the version actually used is the one reviewed here rather than
 # whatever the transitive resolver picks.
 #
-# Versions are pinned exactly. Hash pinning is not used for the reasons
-# given in requirements.txt (per-platform wheels / source builds on ARM).
+# Direct versions are pinned exactly, but -- honestly -- this file is
+# NOT hash-pinned and its transitive dependencies (enviroplus pulls in
+# spidev, ltr559, st7735, Pillow and more) are resolved unpinned at
+# install time. A hash lock cannot be generated off a Pi: several of
+# these packages build from source on ARM, so their artifact hashes
+# depend on the Pi's architecture and Python version, and no
+# per-platform hardware lock exists yet. setup.sh/Grafana.sh warn about
+# this at install time. Generating requirements-hardware-lock.txt on a
+# real Pi (pip-compile --generate-hashes on the target) is the fix;
+# until then, Dependabot plus the pip-audit --no-deps check of these
+# direct pins in CI are the mitigations, not a substitute.
 bme280==0.7
 pms5003==1.0.1
 enviroplus==1.0.2

@@ -28,17 +28,16 @@ jobs:
           python-version: '3.12'
           cache: pip
 
-      - name: Install pinned security scanners
+      - name: Install pinned dependency auditor
         run: >-
           python -m pip install --disable-pip-version-check --only-binary=:all:
-          bandit==1.9.4 pip-audit==2.10.1
+          pip-audit==2.10.1
 
-      # Scan every Python file in the repo, not just logger.py.
-      # B101 (assert) and B404/B603 (subprocess in tests) are expected
-      # in test code; everything else still fails the audit.
-      - name: Run Bandit on all Python
-        run: bandit -r logger.py tests/ -q --skip B101,B404,B603
-
+      # No Bandit run here: it scans this repo's own code, which only
+      # changes on push/PR -- already covered by security.yml. The point
+      # of the weekly run is that the vulnerability database changes even
+      # when the code does not, so only the dependency audit repeats.
+      #
       # Audit transitive dependencies too: a vulnerable transitive pin is
       # still a vulnerability. requirements-lock.txt is hash-pinned with
       # every transitive version locked, so pip-audit can audit it with

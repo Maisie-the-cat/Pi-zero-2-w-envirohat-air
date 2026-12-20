@@ -71,13 +71,21 @@ LOGGER_ENV_VARS = (
     "DB_RETRY_ATTEMPTS", "DB_RETRY_DELAY", "RETENTION_DAYS",
     "DB_CONNECTION_TIMEOUT_SECONDS", "SHUTDOWN_FLUSH_TIMEOUT_SECONDS",
     "ASYNC_EXECUTOR_WORKERS", "TEMPERATURE_COMPENSATION_FACTOR",
+    "DB_STATEMENT_TIMEOUT_SECONDS", "SENSOR_READ_TIMEOUT_SECONDS",
+    "DB_SSL_MODE", "DB_SSL_CA", "DB_SSL_CERT", "DB_SSL_KEY",
+    "PROMETHEUS_ALLOW_NON_LOOPBACK", "SPOOL_ENABLED", "SPOOL_PATH",
+    "CALIBRATION_VERSION", "ALTITUDE_METRES", "ENV_FILE",
 )
 
 
 @pytest.fixture(autouse=True)
-def clean_logger_env(monkeypatch):
+def clean_logger_env(monkeypatch, tmp_path):
     for name in LOGGER_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    # The logger rejects empty/placeholder passwords; tests use a
+    # throwaway one and a per-test spool file.
+    monkeypatch.setenv("DB_PASSWORD", "test-password-not-a-secret")
+    monkeypatch.setenv("SPOOL_PATH", str(tmp_path / "spool.sqlite3"))
     yield
 
 
@@ -98,6 +106,10 @@ def make_reading(temperature=21.5, timestamp=None, **overrides):
         "pm25": 7.0,
         "pm10": 10.0,
         "cpu_temp": 42.0,
+        "temperature_raw": temperature,
+        "humidity_raw": 48.0,
+        "compensation_factor": 2.25,
+        "calibration_version": None,
     }
     reading.update(overrides)
     return reading

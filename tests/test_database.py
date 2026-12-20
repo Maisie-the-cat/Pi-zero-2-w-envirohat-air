@@ -42,9 +42,10 @@ def _assert_authoritative_schema(block, source):
             f"{source}: {column} must be nullable so partial readings store NULL"
         )
     indexes = re.findall(r"INDEX\s+\w+\s*\((\w+)\)", block, re.IGNORECASE)
-    assert indexes == ["timestamp"], (
-        f"{source}: timestamp must be the only index, got {indexes}"
+    assert indexes == ["reading_uuid", "timestamp"], (
+        f"{source}: expected uuid unique + timestamp indexes, got {indexes}"
     )
+    assert "UNIQUE INDEX uq_sensor_readings_reading_uuid" in block
 
 
 class TestSchemaConsistency:
@@ -93,11 +94,11 @@ class TestDatabaseWrites:
 
         query, values = cursor.executemany.call_args.args
         assert "INSERT INTO sensor_readings" in query
-        assert query.count("%s") == 12
+        assert query.count("%s") == 17
         assert "21.5" not in query  # values are bound, never interpolated
         assert len(values) == 2
-        assert values[0][1] == 21.5
-        assert values[1][1] == 22.0
+        assert values[0][2] == 21.5
+        assert values[1][2] == 22.0
         connection.commit.assert_called_once_with()
         assert list(sensor_logger.batch_data) == []
 
@@ -117,7 +118,7 @@ class TestDatabaseWrites:
 
         _, values = cursor.executemany.call_args.args
         inserted = [
-            value[0].replace(tzinfo=None) if hasattr(value[0], "replace") else value[0]
+            value[1].replace(tzinfo=None) if hasattr(value[1], "replace") else value[1]
             for value in values
         ]
         assert inserted == [first.replace(tzinfo=None), second.replace(tzinfo=None)]
@@ -131,7 +132,7 @@ class TestDatabaseWrites:
             assert sensor_logger._insert_batch() is True
 
         _, values = cursor.executemany.call_args.args
-        assert values[0][8:11] == (None, None, None)
+        assert values[0][11:14] == (None, None, None)
 
     def test_insert_failure_keeps_batch_for_retry(self, sensor_logger):
         connection = MagicMock()
