@@ -22,4 +22,4 @@
 # remain unhashed for the reasons given in requirements-hardware.txt.
 mysql-connector-python==26.10.0
 python-dotenv==1.2.4
-prometheus-client==0.26.0
+prometheus-client==0.27.0
